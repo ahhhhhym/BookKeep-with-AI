@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
-import { mkdtempSync, readFileSync, writeFileSync, mkdirSync } from 'node:fs';
+import realFs, * as fs from 'node:fs';
+import { mkdtempSync, readFileSync, writeFileSync, mkdirSync, truncateSync } from 'node:fs';
 import path from 'node:path';
 import { tmpdir } from 'node:os';
 import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto';
@@ -11,6 +12,12 @@ import { parseCandidateOutput } from '../../src/shared/candidate';
 import { validateIpcRequest } from '../../src/main/ipc/validate-request';
 import { CHANNEL_SPECS } from '../../src/shared/ipc';
 import { CONTRACT_VERSION } from '../../src/shared/constants';
+import { regularPath } from '../../src/main/storage/safe-file';
+
+vi.mock('node:fs', async (importOriginal) => {
+  const actual = await importOriginal<typeof fs>();
+  return { ...actual, lstatSync: vi.fn(actual.lstatSync), writeFileSync: vi.fn(actual.writeFileSync) };
+});
 
 const syntheticSecret = 'unit-test-only-not-a-provider-key';
 function setup(available = true) {
@@ -56,9 +63,24 @@ describe('S09 secret store (mock encryption, no real provider key)', () => {
     store.save({ expectedVersion: 2, action: 'remove' }, 'c');
     expect(() => new SecretStore(dir, encryption).readForProvider()).toThrow('SECRET_REQUIRED');
   });
-  it.each([' abc', 'abc ', 'a\nb', 'a\tb', 'a b', ''])('rejects invalid opaque input without writing (%j)', (value) => {
+  it.each([' abc', 'abc ', 'a\nb', 'a\tb', 'a b', '', 'a\u007fb', 'a\u0080b', 'a\u00a0b', 'a密b', 'a'.repeat(513)])('rejects invalid opaque input without writing (%j)', (value) => {
     const { store } = setup(); expect(() => store.save({ ...save(), secret: value }, 'a')).toThrow('SECRET_INVALID');
     expect(store.status().version).toBe(0);
+  });
+  it.each(['!', '~'.repeat(512)])('preserves visible ASCII at the length boundaries', (secret) => {
+    const { store } = setup();
+    store.save({ ...save(), secret }, 'a');
+    expect(store.readForProvider()).toBe(secret);
+  });
+  it.each([{ version: 2 }, { mode: 'absent' }, { blob: '' }])('fails closed when the encrypted disk record changes (%j)', (patch) => {
+    const { store, file, encryption } = setup();
+    store.save(save(), 'a');
+    const record = JSON.parse(readFileSync(file, 'utf8'));
+    writeFileSync(file, JSON.stringify({ ...record, ...patch }));
+    const decrypt = vi.spyOn(encryption, 'decryptString');
+    expect(() => store.readForProvider()).toThrow('SECRET_UNREADABLE');
+    expect(decrypt).not.toHaveBeenCalled();
+    expect(store.status()).toMatchObject({ configured: false, lastErrorCode: 'SECRET_UNREADABLE' });
   });
   it('S15 actual encryption failure revokes prior persistent blob and keeps only this session', () => {
     const { store, file, dir, encryption } = setup(); store.save(save(), 'a');
@@ -79,6 +101,117 @@ describe('S09 secret store (mock encryption, no real provider key)', () => {
     expect(() => store.save(save(), 'a')).toThrow('STORAGE_UNAVAILABLE');
     expect(store.status()).toMatchObject({ configured: false, version: 0 });
     expect(new SecretStore(dir, encryption).status().lastErrorCode).toBe('SECRET_UNREADABLE');
+  });
+});
+describe('probe file safety', () => {
+  it('checks link metadata even when a path does not resolve', () => {
+    const { dir } = setup();
+    const file = path.join(dir, 'missing-entry');
+    const lstat = realFs.lstatSync;
+    const spy = vi.mocked(fs.lstatSync).mockImplementation(((target: fs.PathLike) =>
+      target === file ? { isSymbolicLink: () => true } : lstat(target)) as typeof lstat);
+    try {
+      expect(() => regularPath(file, dir, false)).toThrow('PERMISSION_DENIED');
+    } finally { spy.mockRestore(); }
+  });
+  it('rejects oversized fixtures before attempting a request', async () => {
+    const { store, dir } = setup();
+    store.save(save(), 'key');
+    const file = path.join(dir, 'oversized-fixture.png');
+    writeFileSync(file, '');
+    truncateSync(file, 10 * 1024 * 1024 + 1);
+    const fetcher = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response());
+    try {
+      const probe = new ProbeService(store, file, path.join(dir, 'logs'));
+      await expect(probe.run('oversized')).resolves.toMatchObject({ imageBytes: 0, requestCount: 0, passed: false });
+      expect(fetcher).not.toHaveBeenCalled();
+    } finally { fetcher.mockRestore(); }
+  });
+  it('checks the log directory before creating it', async () => {
+    const { store, dir } = setup();
+    const logs = path.join(dir, 'logs');
+    const lstat = realFs.lstatSync;
+    const spy = vi.mocked(fs.lstatSync).mockImplementation(((target: fs.PathLike) =>
+      target === logs ? { isSymbolicLink: () => true } : lstat(target)) as typeof lstat);
+    try {
+      const probe = new ProbeService(store, path.resolve('assets/probe/s09-receipt-v1.png'), logs);
+      await expect(probe.run('log-path')).rejects.toMatchObject({ code: 'STORAGE_UNAVAILABLE' });
+      expect(fs.existsSync(logs)).toBe(false);
+    } finally { spy.mockRestore(); }
+  });
+  it('writes log files exclusively and persists only the public report metadata', async () => {
+    const { store, dir } = setup();
+    store.save(save(), 'key');
+    const logs = path.join(dir, 'logs');
+    const write = vi.mocked(fs.writeFileSync);
+    write.mockClear();
+    const fetcher = vi.spyOn(globalThis, 'fetch').mockResolvedValue(success());
+    try {
+      const probe = new ProbeService(store, path.resolve('assets/probe/s09-receipt-v1.png'), logs);
+      const report = await probe.run('public-log');
+      const logFile = path.join(logs, 's09-probe-' + report.id + '.json');
+      const persisted = JSON.parse(readFileSync(logFile, 'utf8'));
+      expect(write).toHaveBeenCalledWith(logFile, expect.any(String), { encoding: 'utf8', flag: 'wx' });
+      expect(persisted).toMatchObject({ httpStatus: 200, actualModel: 'deepseek-flash', usage: { totalTokens: 444 } });
+      for (const field of ['requestSent', 'diagnostics', 'retryAfterMs']) {
+        expect(report).not.toHaveProperty(field);
+        expect(persisted).not.toHaveProperty(field);
+      }
+    } finally { fetcher.mockRestore(); }
+  });
+});
+describe('probe readiness and receipts', () => {
+  it.each([401, 403, 402, 404, 200])('revokes successful evidence after a decisive same-version failure (HTTP %i)', async (status) => {
+    const { store, dir } = setup();
+    store.save(save(), 'key');
+    const fetcher = vi.spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(success())
+      .mockResolvedValueOnce(status === 200 ? success(JSON.stringify({ ...output, candidates: [] })) : new Response(null, { status }));
+    try {
+      const probe = new ProbeService(store, path.resolve('assets/probe/s09-receipt-v1.png'), path.join(dir, 'logs'));
+      const first = await probe.run('pass');
+      expect(probe.verifiedEvidenceId).toBe(first.id);
+      await expect(probe.run('fail')).resolves.toMatchObject({ passed: false });
+      expect(probe.verified).toBe(false);
+      expect(probe.verifiedEvidenceId).toBeNull();
+      expect(await probe.run('pass')).toBe(first);
+      expect(probe.verified).toBe(false);
+      expect(fetcher).toHaveBeenCalledTimes(2);
+    } finally { fetcher.mockRestore(); }
+  });
+  it('keeps successful evidence after a transient failure on the same version', async () => {
+    const { store, dir } = setup();
+    store.save(save(), 'key');
+    const fetcher = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(success()).mockResolvedValueOnce(new Response(null, { status: 503 }));
+    try {
+      const probe = new ProbeService(store, path.resolve('assets/probe/s09-receipt-v1.png'), path.join(dir, 'logs'));
+      const first = await probe.run('pass');
+      await expect(probe.run('temporary')).resolves.toMatchObject({ errorCode: 'PROVIDER_TEMPORARY' });
+      expect(probe.verifiedEvidenceId).toBe(first.id);
+    } finally { fetcher.mockRestore(); }
+  });
+  it('evicts the oldest inserted receipt at capacity even if it was replayed', async () => {
+    const { store, dir } = setup();
+    const probe = new ProbeService(store, path.resolve('assets/probe/s09-receipt-v1.png'), path.join(dir, 'logs'));
+    const first = await probe.run('0');
+    for (let id = 1; id < 100; id++) await probe.run(String(id));
+    expect(await probe.run('0')).toBe(first);
+    await probe.run('100');
+    expect(probe.hasReceipt('0')).toBe(false);
+    expect(probe.hasReceipt('1')).toBe(true);
+    expect(probe.hasReceipt('100')).toBe(true);
+  });
+  it('removes a rejected receipt so the same mutation can be retried', async () => {
+    const { store, dir } = setup();
+    const logs = path.join(dir, 'logs');
+    writeFileSync(logs, '');
+    const probe = new ProbeService(store, path.resolve('assets/probe/s09-receipt-v1.png'), logs);
+    const first = probe.run('retry');
+    expect(probe.run('retry')).toBe(first);
+    await expect(first).rejects.toMatchObject({ code: 'STORAGE_UNAVAILABLE' });
+    fs.unlinkSync(logs);
+    await expect(probe.run('retry')).resolves.toMatchObject({ errorCode: 'SECRET_REQUIRED' });
+    expect(probe.hasReceipt('retry')).toBe(true);
   });
 });
 describe('S09 HTTP mocks (not real API evidence)', () => {

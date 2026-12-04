@@ -9,7 +9,12 @@ export function regularPath(file: string, root: string, mustExist = true): strin
   if (relative==='..'||relative.startsWith('..'+path.sep)||path.isAbsolute(relative)) throw new AppError('PERMISSION_DENIED');
   let walk = absolute;
   while (true) {
-    if (existsSync(walk) && lstatSync(walk).isSymbolicLink()) throw new AppError('PERMISSION_DENIED');
+    try {
+      if (lstatSync(walk).isSymbolicLink()) throw new AppError('PERMISSION_DENIED');
+    } catch (error) {
+      if (error instanceof AppError) throw error;
+      if ((error as NodeJS.ErrnoException)?.code !== 'ENOENT') throw new AppError('PERMISSION_DENIED');
+    }
     const parent = path.dirname(walk);
     if (parent === walk) break;
     walk = parent;

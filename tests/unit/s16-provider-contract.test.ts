@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
+import { AppError } from '../../src/shared/errors';
 import { requestImageJson, type TransportMetadata } from '../../src/main/services/providers/transport';
 import { proposal } from './db/review-fixture';
 const metadata = (): TransportMetadata => ({ httpStatus: null, actualModel: null, usage: null });
@@ -42,5 +43,40 @@ describe('S16 provider transport contract; injected fetch, external HTTP zero', 
     const fetcher: typeof fetch = async (_url, init) => new Promise((_resolve, reject) => { init!.signal!.addEventListener('abort', () => reject(new Error('synthetic abort')), { once: true }); });
     await expect(requestImageJson({ ...request, metadata: meta, fetcher, timeoutMs: 10, onRequestSent: sent })).rejects.toMatchObject({ code: 'REQUEST_TIMEOUT' });
     expect(meta.requestSent).toBe(true); expect(sent).toHaveBeenCalledOnce();
+  });
+  it('reports external cancellation during an active request', async () => {
+    const controller = new AbortController();
+    const fetcher: typeof fetch = async (_url, init) => new Promise((_resolve, reject) => {
+      init!.signal!.addEventListener('abort', () => reject(new Error('synthetic abort')), { once: true });
+    });
+    const pending = requestImageJson({ ...request, metadata: metadata(), fetcher, signal: controller.signal });
+    controller.abort();
+    await expect(pending).rejects.toMatchObject({ code: 'CANCELLED' });
+  });
+  it('marks the attempt before the callback and rolls it back when the callback fails', async () => {
+    const meta = metadata();
+    const failure = new AppError('STATE_CONFLICT');
+    const fetcher = vi.fn(async () => new Response());
+    let markedDuringCallback: boolean | undefined;
+    const onRequestSent = () => {
+      markedDuringCallback = meta.requestSent;
+      throw failure;
+    };
+    await expect(requestImageJson({ ...request, metadata: meta, fetcher, onRequestSent })).rejects.toBe(failure);
+    expect(markedDuringCallback).toBe(true);
+    expect(meta.requestSent).toBe(false);
+    expect(fetcher).not.toHaveBeenCalled();
+  });
+  it('keeps array indexes in schema diagnostics and redacts indexed scalar fields', async () => {
+    const meta = metadata();
+    const candidate = { ...proposal(), amountFen: 1.5, 'name[12345]': null };
+    const content = { schemaVersion: 'bk-candidate.v1', candidates: [candidate], 'warnings[1000]': [] };
+    const fetcher = async () => new Response(envelope(content));
+    await expect(requestImageJson({ ...request, metadata: meta, fetcher })).rejects.toMatchObject({ code: 'OUTPUT_SCHEMA_INVALID' });
+    expect(meta.diagnostics?.issues.map(({ path }) => path)).toContain('root.candidates[0].amountFen');
+    expect(meta.diagnostics?.issues.filter(({ code }) => code === 'UNKNOWN_KEY')).toEqual([
+      { path: 'root', code: 'UNKNOWN_KEY' },
+      { path: 'root', code: 'UNKNOWN_KEY' },
+    ]);
   });
 });

@@ -295,11 +295,13 @@ app.on('second-instance', () => {
 });
 
 app.on('will-quit', () => {
-  dataset?.shutdown();
-  recognition?.shutdown();
-  secrets?.clearSession();
-  store?.close();
-  store = null;
+  try { dataset?.shutdown(); } catch { console.warn('[bookkeep] quit cleanup step failed'); }
+  try { recognition?.shutdown(); } catch { console.warn('[bookkeep] quit cleanup step failed'); }
+  try { secrets?.clearSession(); } catch { console.warn('[bookkeep] quit cleanup step failed'); }
+  try {
+    store?.close();
+    store = null;
+  } catch { console.warn('[bookkeep] quit cleanup step failed'); }
 });
 
 const singleInstanceLocked = app.requestSingleInstanceLock();

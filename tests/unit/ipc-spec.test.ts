@@ -1,4 +1,8 @@
-import { describe, expect, it } from 'vitest';
+import { randomUUID } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { runInNewContext } from 'node:vm';
+import ts from 'typescript';
+import { describe, expect, it, vi } from 'vitest';
 import { CONTRACT_VERSION, MAX_IPC_PAYLOAD_BYTES } from '../../src/shared/constants';
 import { AppError } from '../../src/shared/errors';
 import {
@@ -9,7 +13,12 @@ import {
   SKELETON_CHANNELS,
   isKnownChannel,
 } from '../../src/shared/ipc';
-import { validateIpcRequest } from '../../src/main/ipc/validate-request';
+import { validateIpcRequest, type ValidatedRequest } from '../../src/main/ipc/validate-request';
+import { registerIpcHandlers, type HandlerDependencies } from '../../src/main/ipc/handlers';
+import type { IpcRouter } from '../../src/main/ipc/registry';
+import type { ProbeInput } from '../../src/shared/probe';
+
+vi.mock('electron', () => ({ BrowserWindow: {}, clipboard: {}, nativeTheme: {} }));
 
 const REQUEST_ID = '3f2504e0-4f89-41d3-9a0c-0305e82c3301';
 const EPOCH = '9b2f8f6a-1c2d-4e3f-8a9b-0c1d2e3f4a5b';
@@ -533,5 +542,74 @@ describe('只读载荷校验', () => {
       buildRequest({ payload: { scenario: 'paid-order' } }),
     );
     expect(request.payload).toEqual({ scenario: 'paid-order' });
+  });
+});
+
+describe('密钥与探针 IPC', () => {
+  it.each([['a\u0080b', 'CONTROL_CHARACTER'], ['a\u00a0b', 'CONTROL_CHARACTER'], ['a密b', 'CONTROL_CHARACTER'], ['a b', 'CONTROL_CHARACTER'], ['', 'SECRET_LENGTH'], ['a'.repeat(513), 'SECRET_LENGTH']])(
+    '拒绝不合规密钥 %j',
+    (secret, issue) => {
+      const request = mutation({ action: 'save', expectedVersion: 0, persistence: 'session', secret });
+      const error = expectAppError(() => validateIpcRequest(CHANNEL_SPECS.settingsSaveSecret, request), 'FIELD_INVALID');
+      expect(error.fieldErrors).toEqual([{ path: 'payload.secret', code: issue }]);
+    },
+  );
+
+  it('在一分钟内限流新探针，允许重放并在窗口结束后接收新请求', () => {
+    const receipts = new Set<string>();
+    const probe = {
+      hasReceipt: (id: string) => receipts.has(id),
+      run: vi.fn((id: string) => { receipts.add(id); return Promise.resolve(); }),
+    };
+    type ProbeHandler = (request: ValidatedRequest<ProbeInput>) => unknown;
+    const handlers = new Map<string, ProbeHandler>();
+    const router = { handle: (spec: { channel: string }, handler: ProbeHandler) => handlers.set(spec.channel, handler) };
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(1_000);
+    try {
+      registerIpcHandlers(router as unknown as IpcRouter, { probe } as unknown as HandlerDependencies);
+      const payload = { fixtureId: 's09-receipt-v1', uploadConsent: true, possibleChargeAccepted: true };
+      const dispatch = (id: string) => handlers.get(IPC.providerProbe)!(
+        validateIpcRequest(CHANNEL_SPECS.providerProbe, mutation(payload, { mutationId: id })),
+      );
+      dispatch(MUTATION_ID);
+      for (let i = 0; i < 5; i++) dispatch(randomUUID());
+      const next = randomUUID();
+      expect(expectAppError(() => dispatch(next), 'PROVIDER_RATE_LIMIT').retryAfterMs).toBe(60_000);
+      expect(probe.run).toHaveBeenCalledTimes(6);
+      dispatch(MUTATION_ID);
+      expect(probe.run).toHaveBeenLastCalledWith(MUTATION_ID);
+      clock.mockReturnValue(60_999);
+      expect(expectAppError(() => dispatch(next), 'PROVIDER_RATE_LIMIT').retryAfterMs).toBe(1);
+      clock.mockReturnValue(61_000);
+      dispatch(next);
+      expect(probe.run).toHaveBeenLastCalledWith(next);
+    } finally { clock.mockRestore(); }
+  });
+});
+
+describe('主进程退出清理', () => {
+  it.each([0, 1, 2, 3])('执行所有清理步骤，即使第 %i 步抛出异常', (failedStep) => {
+    // Execute the registered listener without starting Electron or opening a ledger.
+    const source = ts.createSourceFile('index.ts', readFileSync('src/main/index.ts', 'utf8'), ts.ScriptTarget.Latest, true);
+    const registration = source.statements.find((statement) =>
+      ts.isExpressionStatement(statement) && ts.isCallExpression(statement.expression)
+      && statement.expression.expression.getText(source) === 'app.on'
+      && statement.expression.arguments[0]?.getText(source) === "'will-quit'",
+    );
+    expect(registration).toBeDefined();
+    const steps = Array.from({ length: 4 }, (_, index) => vi.fn(() => {
+      if (index === failedStep) throw new Error('synthetic cleanup failure');
+    }));
+    const warn = vi.fn();
+    runInNewContext(registration!.getText(source), {
+      app: { on: (_event: string, listener: () => void) => listener() },
+      console: { warn },
+      dataset: { shutdown: steps[0] },
+      recognition: { shutdown: steps[1] },
+      secrets: { clearSession: steps[2] },
+      store: { close: steps[3] },
+    });
+    for (const step of steps) expect(step).toHaveBeenCalledOnce();
+    expect(warn).toHaveBeenCalledExactlyOnceWith('[bookkeep] quit cleanup step failed');
   });
 });

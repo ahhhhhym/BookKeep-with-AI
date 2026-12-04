@@ -49,6 +49,11 @@ export class SecretStore {
       if (!this.encryptionAvailable()) throw new Error();
       regularPath(this.file,path.dirname(this.file));
       const value = JSON.parse(readBoundedFile(this.file,16384).toString('utf8'));
+      if (typeof value !== 'object' || value === null || Array.isArray(value)
+        || value.mode !== 'encrypted' || value.version !== this.version
+        || typeof value.blob !== 'string' || value.blob.length === 0) {
+        throw new AppError('SECRET_UNREADABLE');
+      }
       const key = this.encryption.decryptString(Buffer.from(value.blob, 'base64'));
       validateSecret(key); return key;
     } catch { this.unreadable = true; throw new AppError('SECRET_UNREADABLE'); }
@@ -93,7 +98,7 @@ export class SecretStore {
   clearSession(): void { this.session = null; if(this.mode==='session')this.mode='absent'; }
 }
 export function validateSecret(value: unknown): asserts value is string {
-  if (typeof value !== 'string' || value.length < 1 || value.length > 512 || value.trim() !== value || /[\u0000-\u0020\u007f]/.test(value)) throw new AppError('SECRET_INVALID');
+  if (typeof value !== 'string' || !/^[\x21-\x7e]{1,512}$/.test(value)) throw new AppError('SECRET_INVALID');
 }
 export function readAiSettings(secret: SecretStore, ledgerId: string | null, verified = false): AiSettingsView {
   const status = secret.status();
