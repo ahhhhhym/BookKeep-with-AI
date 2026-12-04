@@ -1,5 +1,7 @@
 /** Single-writer, atomic dataset snapshots outside ledger generations. Never opens a personal directory. */
-import { closeSync, existsSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { closeSync, createReadStream, createWriteStream, existsSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { Transform } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { AppError, type ErrorCode } from '../../../shared/errors';
@@ -38,6 +40,8 @@ type PreparedRecord = {
         bytes: number;
     }[];
 };
+type SaveResult = { saved: boolean };
+const MAX_ARTIFACT_SAVE_BYTES = 512 * 1024 * 1024;
 type Tombstone = {
     id: string;
     sampleId: string;
@@ -116,6 +120,8 @@ export class DatasetService {
     private contactKeys = new Set<string>();
     private readonly clock: () => number;
     private closed = false;
+    private readonly saveReceipts = new Map<string, string>();
+    private activeSave?: { artifactId: string; mutationId: string; result: Promise<SaveResult> };
     constructor(private readonly env: DatasetEnvironment) {
         if (!/^[a-f0-9-]{36}$/.test(env.ledgerId()))
             error('DATASET_INVALID');
@@ -635,42 +641,168 @@ export class DatasetService {
         this.state.exports.push(e);
         return { artifactId: id, manifestHash, exportedCount: selected.length, subset, parentDatasetVersionId: subset ? v.id : null, frameworkOnly: true, modelTrained: false };
     }
-    private checkArtifact(id: string) {
+    private artifactRecord(id: string, exportsOnly = false): ExportRecord | PreparedRecord {
         if (!/^[a-f0-9-]{36}$|^[a-f0-9]{64}$/.test(id))
             error('ARTIFACT_MISSING');
-        const e = this.state.exports.find(e => e.id === id);
-        if (e) {
-            if (e.status !== 'completed')
-                error('DATASET_WITHDRAWN');
-            this.version(e.versionId);
-            for (const f of e.files) {
-                const file = this.file('artifacts', id, f.path);
-                if (!existsSync(file))
-                    error('ARTIFACT_MISSING');
-                if (bytesHash(readFileSync(file)) !== f.sha256)
+        const record = this.state.exports.find(e => e.id === id)
+            ?? (exportsOnly ? undefined : this.state.prepared.find(p => p.id === id));
+        if (!record)
+            error('ARTIFACT_MISSING');
+        if ('status' in record && record.status !== 'completed')
+            error('DATASET_WITHDRAWN');
+        this.version(record.versionId);
+        return record;
+    }
+    private readArtifactFile(id: string, file: ExportRecord['files'][number]): Buffer {
+        const source = this.file('artifacts', id, file.path);
+        if (!existsSync(source))
+            error('ARTIFACT_MISSING');
+        const bytes = readFileSync(source);
+        if (bytesHash(bytes) !== file.sha256)
+            error('HASH_MISMATCH');
+        return bytes;
+    }
+    private checkArtifact(id: string): void {
+        for (const file of this.artifactRecord(id).files)
+            this.readArtifactFile(id, file);
+    }
+    artifactFiles(id: string): { relative: string; bytes: Buffer }[] {
+        this.current();
+        const record = this.artifactRecord(id);
+        if (!('status' in record)) {
+            for (const file of record.files)
+                this.readArtifactFile(id, file);
+            error('ARTIFACT_MISSING');
+        }
+        return record.files.map(file => ({ relative: file.path, bytes: this.readArtifactFile(id, file) }));
+    }
+    async saveArtifact(
+        artifactId: string,
+        chooseDirectory: () => Promise<string | null>,
+        mutationId: string,
+        options?: { maxTotalBytes?: number },
+    ): Promise<SaveResult> {
+        const receipt = this.saveReceipts.get(mutationId);
+        if (receipt !== undefined) {
+            if (receipt !== artifactId)
+                error('IDEMPOTENCY_CONFLICT');
+            return { saved: true };
+        }
+        if (this.activeSave) {
+            if (this.activeSave.mutationId !== mutationId)
+                error('STATE_CONFLICT');
+            if (this.activeSave.artifactId !== artifactId)
+                error('IDEMPOTENCY_CONFLICT');
+            return this.activeSave.result;
+        }
+        const result = Promise.resolve()
+            .then(() => this.publishArtifact(artifactId, chooseDirectory, options?.maxTotalBytes ?? MAX_ARTIFACT_SAVE_BYTES))
+            .then(result => {
+                if (result.saved)
+                    this.saveReceipts.set(mutationId, artifactId);
+                return result;
+            })
+            .finally(() => { this.activeSave = undefined; });
+        this.activeSave = { artifactId, mutationId, result };
+        return result;
+    }
+    private saveSource(id: string, file: ExportRecord['files'][number]): string {
+        const source = this.file('artifacts', id, file.path);
+        const info = lstatSync(source, { throwIfNoEntry: false });
+        if (!info?.isFile())
+            error('ARTIFACT_MISSING');
+        if (info.size !== file.bytes)
+            error('HASH_MISMATCH');
+        return source;
+    }
+    private checkSaveDestination(directory: string, target: string): void {
+        for (let dir = directory; ; dir = path.dirname(dir)) {
+            if (!lstatSync(dir, { throwIfNoEntry: false })?.isDirectory())
+                error('EXPORT_FAILED');
+            if (path.dirname(dir) === dir)
+                break;
+        }
+        if (lstatSync(target, { throwIfNoEntry: false }))
+            error('EXPORT_FAILED');
+    }
+    private async publishArtifact(id: string, chooseDirectory: () => Promise<string | null>, maxTotalBytes: number): Promise<SaveResult> {
+        let stageDir: string | undefined;
+        try {
+            this.current();
+            const epoch = this.state.epoch;
+            const { manifestHash, files } = this.artifactRecord(id, true);
+            const filesHash = hashPayload(files);
+            let expectedTotal = 0;
+            for (const file of files) {
+                this.saveSource(id, file);
+                expectedTotal += file.bytes;
+                if (expectedTotal > maxTotalBytes)
+                    error('EXPORT_FAILED');
+            }
+            const selected = await chooseDirectory();
+            if (selected === null)
+                return { saved: false };
+
+            const recheckArtifact = () => {
+                this.current();
+                if (this.state.epoch !== epoch)
+                    error('STALE_EPOCH');
+                const current = this.artifactRecord(id, true);
+                if (current.manifestHash !== manifestHash || current.files.length !== files.length || hashPayload(current.files) !== filesHash)
+                    error('HASH_MISMATCH');
+            };
+            recheckArtifact();
+            const directory = path.resolve(selected);
+            const name = 'BookKeepAI-dataset-' + id;
+            const target = path.join(directory, name);
+            this.checkSaveDestination(directory, target);
+            const stage = path.join(directory, `.${name}.${randomUUID()}.tmp`);
+            mkdirSync(stage, { mode: 0o700 });
+            stageDir = stage;
+
+            let total = 0;
+            for (const file of files) {
+                const output = path.resolve(stage, file.path);
+                if (path.isAbsolute(file.path) || file.path.includes(':') || !output.startsWith(stage + path.sep))
+                    error('PERMISSION_DENIED');
+                const source = this.saveSource(id, file);
+                mkdirSync(path.dirname(output), { recursive: true });
+                const hash = createHash('sha256');
+                let size = 0;
+                const verify = new Transform({
+                    transform(chunk: Buffer, _encoding, callback) {
+                        size += chunk.length;
+                        total += chunk.length;
+                        if (size > file.bytes || total > maxTotalBytes) {
+                            callback(new AppError('HASH_MISMATCH'));
+                            return;
+                        }
+                        hash.update(chunk);
+                        callback(null, chunk);
+                    },
+                });
+                await pipeline(createReadStream(source), verify, createWriteStream(output, { flags: 'wx', mode: 0o600 }));
+                if (size !== file.bytes || hash.digest('hex') !== file.sha256)
                     error('HASH_MISMATCH');
             }
+            recheckArtifact();
+            this.checkSaveDestination(directory, target);
+            renameSync(stage, target);
+            stageDir = undefined;
+            return { saved: true };
         }
-        else {
-            const prepared = this.state.prepared.find(p => p.id === id);
-            if (!prepared)
-                error('ARTIFACT_MISSING');
-            this.version(prepared.versionId);
-            for (const f of prepared.files) {
-                const file = this.file('artifacts', id, f.path);
-                if (!existsSync(file))
-                    error('ARTIFACT_MISSING');
-                if (bytesHash(readFileSync(file)) !== f.sha256)
-                    error('HASH_MISMATCH');
+        catch (cause) {
+            if (cause instanceof AppError)
+                throw cause;
+            throw new AppError('EXPORT_FAILED');
+        }
+        finally {
+            if (stageDir) {
+                try { rmSync(stageDir, { recursive: true, force: true }); }
+                catch { /* Preserve the save error if temporary files cannot be removed. */ }
             }
         }
     }
-    /** Main-process native-save helper. Renderer supplies only an artifact id; selection stays native. */
-    artifactFiles(id: string): {
-        relative: string;
-        bytes: Buffer;
-    }[] { this.current(); this.checkArtifact(id); const e = this.state.exports.find(e => e.id === id)!; if (!e)
-        error('ARTIFACT_MISSING'); return e.files.map(f => ({ relative: f.path, bytes: readFileSync(this.file('artifacts', id, f.path)) })); }
     private startRun(c: Extract<DatasetCommand, {
         op: 'evaluate';
     }>) {
