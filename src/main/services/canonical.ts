@@ -27,7 +27,14 @@ export function canonicalJson(value: unknown): string {
     return JSON.stringify(Number.isFinite(value) ? value : String(value));
   }
   if (typeof value === 'string' || typeof value === 'boolean') return JSON.stringify(value);
-  if (Array.isArray(value)) return `[${value.map((item) => canonicalJson(item === undefined ? null : item)).join(',')}]`;
+  if (Array.isArray(value)) {
+    const items: string[] = [];
+    for (let i = 0; i < value.length; i++) {
+      const item: unknown = i in value ? value[i] : undefined;
+      items.push(item === undefined ? 'null' : canonicalJson(item));
+    }
+    return `[${items.join(',')}]`;
+  }
   if (typeof value === 'object') {
     const record = value as Record<string, unknown>;
     const keys = Object.keys(record)

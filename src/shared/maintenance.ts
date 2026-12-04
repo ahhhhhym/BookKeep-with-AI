@@ -1,6 +1,6 @@
 import type { ChannelSpec } from './ipc';
 import type { TransactionFilter, BackupArtifactView } from './entities';
-import { isPlainRecord, isUuidV4 } from './validation';
+import { isDenseArray, isPlainRecord, isUuidV4 } from './validation';
 export interface CsvInput { filter: TransactionFilter; snapshotRevision: number | null }
 export type ActivityInput = { jobId:string; event:'focus'|'interaction'|'blur'|'cancel' };
 export type RestoreStatus =
@@ -22,7 +22,7 @@ const required=[['filter','snapshotRevision'],['backupId'],['artifactId'],[],['s
 function valid(i:number,v:Record<string,unknown>):boolean {
   if(i===0){
     const f=v.filter;
-    return (v.snapshotRevision===null||Number.isSafeInteger(v.snapshotRevision)&&Number(v.snapshotRevision)>=0) && isPlainRecord(f) && Object.keys(f).every(k=>['dateStart','dateEnd','nameQuery','categoryIds','deleted'].includes(k)) && ['dateStart','dateEnd','nameQuery'].every(k=>f[k]===null||typeof f[k]==='string'&&String(f[k]).length<=100) && f.deleted==='active' && Array.isArray(f.categoryIds)&&f.categoryIds.length<=500&&f.categoryIds.every(x=>typeof x==='string'&&/^[A-Za-z0-9_-]{1,64}$/.test(x));
+    return (v.snapshotRevision===null||Number.isSafeInteger(v.snapshotRevision)&&Number(v.snapshotRevision)>=0) && isPlainRecord(f) && Object.keys(f).every(k=>['dateStart','dateEnd','nameQuery','categoryIds','deleted'].includes(k)) && ['dateStart','dateEnd','nameQuery'].every(k=>f[k]===null||typeof f[k]==='string'&&String(f[k]).length<=100) && f.deleted==='active' && isDenseArray(f.categoryIds)&&f.categoryIds.length<=500&&f.categoryIds.every(x=>typeof x==='string'&&/^[A-Za-z0-9_-]{1,64}$/.test(x));
   }
   if(i===1)return isUuidV4(v.backupId);
   if(i===2)return isUuidV4(v.artifactId);

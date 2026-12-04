@@ -4,13 +4,20 @@ import {tmpdir} from 'node:os';
 import path from 'node:path';
 import {randomUUID} from 'node:crypto';
 import {harness,label,proposal,LEDGER,waitRun} from '../fixtures/s13';
-import {DATASET_NOTICE,type Run} from '../../src/shared/dataset';
+import {DATASET_NOTICE,validDatasetCommand,type Run} from '../../src/shared/dataset';
 import {DatasetService,type DatasetEnvironment} from '../../src/main/services/dataset/store';
 import type {EvaluationProvider} from '../../src/main/services/dataset/provider';
 const roots:string[]=[];
 const setup=(override:Partial<DatasetEnvironment>={})=>{const root=mkdtempSync(path.join(tmpdir(),'BookKeep S13 invariants '));roots.push(root);return harness(root,override);};
 afterEach(()=>roots.splice(0).forEach(root=>rmSync(root,{recursive:true,force:true})));
 const runCmd=(versionId:string)=>({op:'evaluate' as const,versionId,scope:'framework' as const,provider:'mock' as const,split:'train' as const,intent:'development' as const,seed:13,promptVersion:'bk-eval.s13.v1',possibleChargeAccepted:false,fixture:null});
+it('dataset version rejects holes in sampleIds and nested synonyms', () => {
+  const sampleId = randomUUID();
+  const command = { op: 'version', tag: 'v1', sampleIds: [sampleId], seed: 13, synonyms: { 午餐: ['午饭'] }, synonymVersion: 'v1' };
+  expect(validDatasetCommand(command)).toBe(true);
+  expect(validDatasetCommand({ ...command, sampleIds: [sampleId, , randomUUID()] })).toBe(false);
+  expect(validDatasetCommand({ ...command, synonyms: { 午餐: [, '午饭'] } })).toBe(false);
+});
 it('ordinary item named constructor is scored without reading object prototype as synonyms',async()=>{const h=setup(),s=h.sample([label(0,{name:'constructor'})]),v=h.version([s.id]);h.responses.set(s.id,[proposal({name:'constructor'})]);const {runId}=h.command(runCmd(v));await waitRun(h.service,runId as string);const report=h.command({op:'align',runId:runId as string,alignment:[{sampleId:s.id,predictionOrdinal:0,labelId:'label-0',reason:'source row'}],reviewer:'human',blindConfirmed:true,duplicatePredictions:[]}).report as {metrics:{key:string;scene:string;value:number|null}[]};expect(report.metrics.find(m=>m.key==='item_acceptable'&&m.scene==='all')?.value).toBe(1);});
 it('same-person second review cannot silently change the once-reviewed labels',()=>{const h=setup(),im=h.addImage(),id=h.register(im,h.grant(im));const saved=[label()];h.command({op:'label',id,expectedVersion:1,labels:saved,annotator:'same',reviewer:null,reviewMode:null,reason:'first',correctionOfLockedTest:false});expect(()=>h.command({op:'label',id,expectedVersion:2,labels:[label(0,{amountFen:1234})],annotator:'same',reviewer:'same',reviewMode:'same_person',reason:'review',correctionOfLockedTest:false})).toThrow('DATASET_INVALID');});
 it('same-store same-amount second real transaction stays separate, detector yields an honest hard-negative FP',async()=>{

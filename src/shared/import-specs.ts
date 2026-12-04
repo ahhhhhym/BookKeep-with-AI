@@ -1,6 +1,6 @@
 import type { ChannelSpec } from './ipc';
 import { IMPORT_CHANNELS as C, IMPORT_PROMPT, NOTICE_VERSION, type CandidateQuery, type ImportInput, type PrepareInput, type ResourceInput, type StartInput, type VersionedJob, type RetryInput, type JobQuery } from './imports';
-import { isPlainRecord, isUuidV4 } from './validation';
+import { isDenseArray, isPlainRecord, isUuidV4 } from './validation';
 const hash = (v: unknown) => typeof v === 'string' && /^[a-f0-9]{64}$/.test(v);
 const version = (v: unknown) => Number.isSafeInteger(v) && Number(v) > 0 && Number(v) < 2147483647;
 const keys = (v: unknown, names: string[]): v is Record<string, unknown> => isPlainRecord(v) && Object.keys(v).length === names.length && names.every(n => n in v);
@@ -18,22 +18,22 @@ export const IMPORT_SPECS = {
     // Paths exist only inside the isolated preload: public API accepts actual File objects.
     imageDrop: spec<{
         paths: string[];
-    }>(C.imageDrop, ['paths'], v => Array.isArray(v.paths) && v.paths.length >= 1 && v.paths.length <= 20 && v.paths.every(p => typeof p === 'string' && p.length <= 32767 && !p.includes('\0')), false, 'F'),
-    imageImport: spec<ImportInput>(C.imageImport, ['selectionTokens', 'retention'], v => Array.isArray(v.selectionTokens) && v.selectionTokens.length >= 1 && v.selectionTokens.length <= 20 && v.selectionTokens.every(isUuidV4) && new Set(v.selectionTokens).size === v.selectionTokens.length && ['keep_original', 'prepared_only'].includes(String(v.retention)), true, 'F'),
-    imagePrepare: spec<PrepareInput>(C.imagePrepare, ['imageAssetId', 'expectedVersion', 'crop', 'masks', 'retainOriginal'], v => isUuidV4(v.imageAssetId) && version(v.expectedVersion) && (v.crop === null || rect(v.crop)) && Array.isArray(v.masks) && v.masks.length <= 50 && v.masks.every(rect) && typeof v.retainOriginal === 'boolean', true, 'F'),
+    }>(C.imageDrop, ['paths'], v => isDenseArray(v.paths) && v.paths.length >= 1 && v.paths.length <= 20 && v.paths.every(p => typeof p === 'string' && p.length <= 32767 && !p.includes('\0')), false, 'F'),
+    imageImport: spec<ImportInput>(C.imageImport, ['selectionTokens', 'retention'], v => isDenseArray(v.selectionTokens) && v.selectionTokens.length >= 1 && v.selectionTokens.length <= 20 && v.selectionTokens.every(isUuidV4) && new Set(v.selectionTokens).size === v.selectionTokens.length && ['keep_original', 'prepared_only'].includes(String(v.retention)), true, 'F'),
+    imagePrepare: spec<PrepareInput>(C.imagePrepare, ['imageAssetId', 'expectedVersion', 'crop', 'masks', 'retainOriginal'], v => isUuidV4(v.imageAssetId) && version(v.expectedVersion) && (v.crop === null || rect(v.crop)) && isDenseArray(v.masks) && v.masks.length <= 50 && v.masks.every(rect) && typeof v.retainOriginal === 'boolean', true, 'F'),
     imageResource: spec<ResourceInput>(C.imageResource, ['imageAssetId', 'variant'], v => isUuidV4(v.imageAssetId) && ['original', 'prepared'].includes(String(v.variant)), false, 'R'),
     imageDelete: spec<{
         imageAssetId: string;
         expectedVersion: number;
         confirmed: true;
     }>(C.imageDelete, ['imageAssetId', 'expectedVersion', 'confirmed'], v => isUuidV4(v.imageAssetId) && version(v.expectedVersion) && v.confirmed === true, true, 'W'),
-    recognitionStart: spec<StartInput>(C.recognitionStart, ['images', 'provider', 'promptVersion', 'uploadConsent', 'forceNew', 'reason'], v => Array.isArray(v.images) && v.images.length >= 1 && v.images.length <= 20 && v.images.every(i => keys(i, ['imageAssetId', 'preparedHash']) && isUuidV4(i.imageAssetId) && hash(i.preparedHash)) && ['mock', 'deepseek'].includes(String(v.provider)) && v.promptVersion === IMPORT_PROMPT && Array.isArray(v.uploadConsent) && v.uploadConsent.length === v.images.length && v.uploadConsent.every(consent) && typeof v.forceNew === 'boolean' && (v.reason === null || (typeof v.reason === 'string' && v.reason.trim().length > 0 && v.reason.length <= 500)) && (!v.forceNew || v.reason !== null), true, 'U'),
+    recognitionStart: spec<StartInput>(C.recognitionStart, ['images', 'provider', 'promptVersion', 'uploadConsent', 'forceNew', 'reason'], v => isDenseArray(v.images) && v.images.length >= 1 && v.images.length <= 20 && v.images.every(i => keys(i, ['imageAssetId', 'preparedHash']) && isUuidV4(i.imageAssetId) && hash(i.preparedHash)) && ['mock', 'deepseek'].includes(String(v.provider)) && v.promptVersion === IMPORT_PROMPT && isDenseArray(v.uploadConsent) && v.uploadConsent.length === v.images.length && v.uploadConsent.every(consent) && typeof v.forceNew === 'boolean' && (v.reason === null || (typeof v.reason === 'string' && v.reason.trim().length > 0 && v.reason.length <= 500)) && (!v.forceNew || v.reason !== null), true, 'U'),
     recognitionCancel: spec<VersionedJob>(C.recognitionCancel, ['jobId', 'expectedVersion'], jobVersion, true, 'W'),
     recognitionRetry: spec<RetryInput>(C.recognitionRetry, ['jobId', 'expectedVersion', 'possibleChargeAccepted', 'uploadConsent'], retry, true, 'U'),
     recognitionResume: spec<RetryInput>(C.recognitionResume, ['jobId', 'expectedVersion', 'possibleChargeAccepted', 'uploadConsent'], retry, true, 'U'),
-    recognitionStatus: spec<JobQuery>(C.recognitionStatus, ['jobId', 'statusFilter', 'page'], v => (v.jobId === null || isUuidV4(v.jobId)) && Array.isArray(v.statusFilter) && v.statusFilter.length <= 5 && v.statusFilter.every(s => ['queued', 'processing', 'completed', 'failed', 'cancelled'].includes(String(s))) && page(v.page), false, 'R'),
+    recognitionStatus: spec<JobQuery>(C.recognitionStatus, ['jobId', 'statusFilter', 'page'], v => (v.jobId === null || isUuidV4(v.jobId)) && isDenseArray(v.statusFilter) && v.statusFilter.length <= 5 && v.statusFilter.every(s => ['queued', 'processing', 'completed', 'failed', 'cancelled'].includes(String(s))) && page(v.page), false, 'R'),
     candidateList: { ...spec<CandidateQuery>(C.candidateList, ['jobId', 'page'], v => (v.jobId === null || isUuidV4(v.jobId)) && page(v.page), false, 'R'), request: {
         required:['jobId','page'],optional:['reviewStates'],allowNullEpoch:false,requireMutationId:false,
-        validatePayload:(v:Record<string,unknown>)=>(v.jobId===null||isUuidV4(v.jobId))&&page(v.page)&&(!('reviewStates' in v)||Array.isArray(v.reviewStates)&&v.reviewStates.length<=4&&v.reviewStates.every((s:unknown)=>['pending_review','approved','rejected','deleted'].includes(String(s))))?[]:[{path:'payload',code:'INVALID_IMPORT_INPUT'}],cast:(v:Record<string,unknown>)=>v as unknown as CandidateQuery,
+        validatePayload:(v:Record<string,unknown>)=>(v.jobId===null||isUuidV4(v.jobId))&&page(v.page)&&(!('reviewStates' in v)||isDenseArray(v.reviewStates)&&v.reviewStates.length<=4&&v.reviewStates.every((s:unknown)=>['pending_review','approved','rejected','deleted'].includes(String(s))))?[]:[{path:'payload',code:'INVALID_IMPORT_INPUT'}],cast:(v:Record<string,unknown>)=>v as unknown as CandidateQuery,
     } },
 };

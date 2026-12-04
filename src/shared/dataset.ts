@@ -1,7 +1,7 @@
 /** Dataset DTOs are separate from the strict online Proposal contract. No file paths or secrets. */
 import { MISSING_FIELDS, parseCandidateOutput, type MissingField, type Proposal } from './candidate';
 import { CANDIDATE_SCHEMA_VERSION } from './constants';
-import { isPlainRecord, isUuidV4 } from './validation';
+import { isDenseArray, isPlainRecord, isUuidV4 } from './validation';
 export const DATASET_SCHEMA = 'bk-dataset.v1';
 export const DATASET_NOTICE = 'dataset-notice.v1';
 export const FIELDS = MISSING_FIELDS;
@@ -338,7 +338,7 @@ export interface DatasetSummary {
 const id = isUuidV4;
 const text = (v: unknown, max = 100) => typeof v === 'string' && v.trim().length > 0 && v.length <= max && !/[\u0000-\u0008\u000b-\u001f]/.test(v);
 const hash = (v: unknown) => typeof v === 'string' && /^[a-f0-9]{64}$/.test(v);
-const list = (v: unknown, check: (x: unknown) => boolean, max = 1000): v is unknown[] => Array.isArray(v) && v.length <= max && v.every(check);
+const list = (v: unknown, check: (x: unknown) => boolean, max = 1000): v is unknown[] => isDenseArray(v) && v.length <= max && v.every(check);
 const exact = (v: unknown, ks: string[]): v is Record<string, unknown> => isPlainRecord(v) && Object.keys(v).length === ks.length && ks.every(k => Object.hasOwn(v, k));
 export function validRights(v: unknown): v is Rights {
     return exact(v, ['sourceType', 'sourceAlias', 'collectedOn', 'registrar', 'licenseStatus', 'licenseAlias', 'licenseVersion', 'purposes', 'recipients', 'allowImages', 'retainUntil', 'reviewAt', 'redactionStatus', 'redactionMethod', 'redactionReviewer']) &&
@@ -350,7 +350,7 @@ export function validRights(v: unknown): v is Rights {
         typeof v.retainUntil === 'string' && Number.isFinite(Date.parse(v.retainUntil)) && typeof v.reviewAt === 'string' && Number.isFinite(Date.parse(v.reviewAt));
 }
 export function validateLabels(input: unknown, categoryIds: readonly string[]): Label[] {
-    if (!Array.isArray(input) || input.length > 100)
+    if (!isDenseArray(input) || input.length > 100)
         throw new Error('LABEL_SCHEMA');
     const seen = new Set<string>();
     const transactions = new Set<string>();
@@ -361,7 +361,8 @@ export function validateLabels(input: unknown, categoryIds: readonly string[]): 
         seen.add(String(raw.labelId));
         transactions.add(String(raw.transactionId));
         const value = raw.value;
-        if (!isPlainRecord(value) || !Array.isArray(value.evidence) || value.evidence.some(e => !isPlainRecord(e) || e.source !== 'human'))
+        if (!isPlainRecord(value) || !isDenseArray(value.evidence) ||
+            !value.evidence.every((e): e is Record<string, unknown> & { source: 'human' } => isPlainRecord(e) && e.source === 'human'))
             throw new Error('HUMAN_EVIDENCE_REQUIRED');
         const parsed = parseCandidateOutput({ schemaVersion: CANDIDATE_SCHEMA_VERSION, candidates: [{ ...value, evidence: value.evidence.map(e => ({ ...e, source: 'image' })) }], warnings: [] }).candidates[0];
         if (parsed.amountFen !== null && (!Number.isSafeInteger(parsed.amountFen) || parsed.amountFen < 1 || parsed.amountFen > 999999999))
@@ -424,7 +425,7 @@ export function validDatasetCommand(v: unknown): v is DatasetCommand {
     switch (v.op) {
         case 'consent': return ['dataset', 'recognition'].includes(String(v.purpose)) && ['grant', 'withdraw'].includes(String(v.decision)) && (v.supersedesId === null || id(v.supersedesId)) && v.noticeVersion === DATASET_NOTICE && (v.rights === null || validRights(v.rights)) && (v.runManifestHash === null || hash(v.runManifestHash));
         case 'register': return ['real', 'synthetic'].includes(String(v.kind)) && (v.predictionJobId === null || id(v.predictionJobId)) && text(v.primaryScene) && list(v.secondaryScenes, x => text(x), 20) && list(v.relations, x => text(x, 64), 100);
-        case 'label': return Array.isArray(v.labels) && v.labels.length <= 100 && (v.reviewer === null || text(v.reviewer)) && [null, 'same_person', 'different_person'].includes(v.reviewMode as null) && typeof v.correctionOfLockedTest === 'boolean';
+        case 'label': return isDenseArray(v.labels) && v.labels.length <= 100 && (v.reviewer === null || text(v.reviewer)) && [null, 'same_person', 'different_person'].includes(v.reviewMode as null) && typeof v.correctionOfLockedTest === 'boolean';
         case 'version': return isPlainRecord(v.synonyms) && Object.keys(v.synonyms).length <= 500 && Object.entries(v.synonyms).every(([k, a]) => text(k) && list(a, x => text(x), 30));
         case 'export': return typeof v.includeImages === 'boolean' && ['evaluation', 'future_training'].includes(String(v.purpose)) && v.confirmed === true;
         case 'evaluate': return ['framework', 'quality'].includes(String(v.scope)) && ['mock', 'deepseek'].includes(String(v.provider)) && ['train', 'dev', 'test'].includes(String(v.split)) && ['development', 'final'].includes(String(v.intent)) && typeof v.possibleChargeAccepted === 'boolean' && (v.fixture === null || v.fixture === 's13-hand-calculated.v1');

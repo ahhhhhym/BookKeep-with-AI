@@ -6,7 +6,7 @@
 import { CONTRACT_VERSION, MAX_IPC_PAYLOAD_BYTES } from '../../shared/constants';
 import { AppError, type FieldIssue } from '../../shared/errors';
 import type { ChannelSpec } from '../../shared/ipc';
-import { exceedsPayloadLimit, isUuidV4, validateObjectKeys } from '../../shared/validation';
+import { exceedsPayloadLimit, hasSparseArray, isUuidV4, validateObjectKeys } from '../../shared/validation';
 
 export interface ValidatedRequest<TPayload> {
   readonly requestId: string;
@@ -32,6 +32,8 @@ export function validateIpcRequest<TPayload>(
   raw: unknown,
   options: ValidateRequestOptions = {},
 ): ValidatedRequest<TPayload> {
+  if (hasSparseArray(raw)) reject([{ path: 'request', code: 'SPARSE_ARRAY' }]);
+
   if (exceedsPayloadLimit(raw)) {
     throw new AppError('PAYLOAD_INVALID', {
       details: { maxBytes: MAX_IPC_PAYLOAD_BYTES },

@@ -8,6 +8,31 @@ import type { FieldIssue } from './errors.js';
 
 export type PlainRecord = Record<string, unknown>;
 
+export function isDenseArray(value: unknown): value is unknown[] {
+  if (!Array.isArray(value)) return false;
+  for (let i = 0; i < value.length; i++) {
+    if (!Object.prototype.hasOwnProperty.call(value, i)) return false;
+  }
+  return true;
+}
+
+export function hasSparseArray(value: unknown): boolean {
+  const seen = new Set<object>();
+  const pending: unknown[] = [value];
+  while (pending.length > 0) {
+    const current = pending.pop();
+    if (typeof current !== 'object' || current === null || seen.has(current)) continue;
+    seen.add(current);
+    const array = Array.isArray(current);
+    if (array && !isDenseArray(current)) return true;
+    // JSON includes indexed elements even if they are non-enumerable.
+    const keys = array ? Object.getOwnPropertyNames(current) : Object.keys(current);
+    const record = current as Record<string, unknown>;
+    for (const key of keys) pending.push(record[key]);
+  }
+  return false;
+}
+
 export function isPlainRecord(value: unknown): value is PlainRecord {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
   const proto = Object.getPrototypeOf(value);

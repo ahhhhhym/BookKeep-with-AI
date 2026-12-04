@@ -10,6 +10,9 @@ import type { LedgerStore } from './ledger-store';
 import { change } from './import-context';
 import { findReceipt } from '../db/receipt-repo';
 import { hashPayload } from './canonical';
+export const STAGE_MAX_FILES = 60;
+export const STAGE_MAX_BYTES = 200 * 1024 * 1024;
+const STAGE_METADATA = /^[a-f0-9-]{36}-stage\.json$/;
 export const sha256 = (bytes: Buffer): string => createHash('sha256').update(bytes).digest('hex');
 type AssetRow = {
     id: string;
@@ -87,7 +90,12 @@ export class ImageService {
         epoch: string;
         x: number;
     }>();
-    constructor(private readonly store: LedgerStore, private readonly owner: () => number | null, private readonly clock = Date.now) {
+    constructor(
+        private readonly store: LedgerStore,
+        private readonly owner: () => number | null,
+        private readonly clock = Date.now,
+        private readonly limits: Readonly<{ maxStageFiles?: number; maxStageBytes?: number }> = {},
+    ) {
         this.cleanStages();
         const cleanup = this.store.withImports(false, c => c.db.prepare<AssetRow>("SELECT * FROM image_asset WHERE retention='prepared_only' AND (original_ref IS NOT NULL OR prepared_ref IS NOT NULL)").all());
         for (const row of cleanup) {
@@ -140,7 +148,7 @@ export class ImageService {
     }
     private cleanStages(strict = false): void {
         for (const name of readdirSync(this.root()))
-            if (/^[a-f0-9-]{36}-stage\.json$/.test(name)) {
+            if (STAGE_METADATA.test(name)) {
                 try {
                     const file = this.safe(name);
                     const m = JSON.parse(readFileSync(file, 'utf8'));
@@ -157,50 +165,90 @@ export class ImageService {
                 }
             }
     }
+    private readSelection(file: string): Buffer {
+        if (!path.isAbsolute(file) || (regularPath(file,path.parse(file).root), lstatSync(file).isSymbolicLink()))
+            throw new AppError('IMAGE_FORMAT');
+        const fd = openSync(file, 'r');
+        try {
+            const stat = fstatSync(fd);
+            if (!stat.isFile())
+                throw new AppError('IMAGE_FORMAT');
+            if (stat.size > IMAGE_LIMIT)
+                throw new AppError('IMAGE_TOO_LARGE');
+            const buffer = Buffer.alloc(Math.min(stat.size + 1, IMAGE_LIMIT + 1));
+            let size = 0;
+            while (size < buffer.length) {
+                const n = readSync(fd, buffer, size, buffer.length - size, null);
+                if (!n)
+                    break;
+                size += n;
+            }
+            if (size > IMAGE_LIMIT || size > stat.size)
+                throw new AppError('IMAGE_TOO_LARGE');
+            return buffer.subarray(0, size);
+        }
+        finally {
+            closeSync(fd);
+        }
+    }
     /** Called only by main native picker or isolated preload webUtils; never public path API. */
     select(paths: string[], source: 'selection' | 'drop'): {
         tokens: string[];
     } {
+        this.cleanStages();
         if (paths.length > 20)
             throw new AppError('BATCH_LIMIT');
+        const { maxStageFiles = STAGE_MAX_FILES, maxStageBytes = STAGE_MAX_BYTES } = this.limits;
+        const stages = readdirSync(this.root()).filter(name => STAGE_METADATA.test(name));
+        if (stages.length + paths.length > maxStageFiles)
+            throw new AppError('STORAGE_FULL');
+        let totalBytes = 0;
+        for (const name of stages) {
+            const bin = this.safe(name.replace('.json', '.bin'));
+            totalBytes += lstatSync(bin, { throwIfNoEntry: false })?.size ?? 0;
+        }
+
         const tokens: string[] = [];
-        for (const file of paths) {
-            const token = randomUUID();
-            let bytes: Buffer | null = null;
-            let errorCode: ErrorCode | null = null;
-            try {
-                if (!path.isAbsolute(file) || (regularPath(file,path.parse(file).root), lstatSync(file).isSymbolicLink()))
-                    throw new AppError('IMAGE_FORMAT');
-                const fd = openSync(file, 'r');
+        const written: string[] = [];
+        try {
+            for (const file of paths) {
+                const token = randomUUID();
+                let bytes: Buffer | null = null;
+                let errorCode: ErrorCode | null = null;
                 try {
-                    const stat = fstatSync(fd);
-                    if (!stat.isFile())
-                        throw new AppError('IMAGE_FORMAT');
-                    if (stat.size > IMAGE_LIMIT)
-                        throw new AppError('IMAGE_TOO_LARGE');
-                    const buffer = Buffer.alloc(Math.min(stat.size + 1, IMAGE_LIMIT + 1));
-                    let size = 0;
-                    while (size < buffer.length) {
-                        const n = readSync(fd, buffer, size, buffer.length - size, null);
-                        if (!n)
-                            break;
-                        size += n;
-                    }
-                    if (size > IMAGE_LIMIT || size > stat.size)
-                        throw new AppError('IMAGE_TOO_LARGE');
-                    bytes = buffer.subarray(0, size);
+                    bytes = this.readSelection(file);
                 }
-                finally {
-                    closeSync(fd);
+                catch (e) {
+                    errorCode = e instanceof AppError ? e.code : 'STORAGE_UNAVAILABLE';
+                }
+                totalBytes += bytes?.length ?? 0;
+                if (totalBytes > maxStageBytes)
+                    throw new AppError('STORAGE_FULL');
+                if (bytes) {
+                    const bin = this.safe(`${token}-stage.bin`);
+                    atomicFile(bin, bytes);
+                    written.push(bin);
+                }
+                const metadata = this.safe(`${token}-stage.json`);
+                atomicFile(metadata, Buffer.from(JSON.stringify({ owner: this.owner(), epoch: this.store.currentEpoch, x: this.clock() + 300000, source, errorCode, consumed: false })));
+                written.push(metadata);
+                tokens.push(token);
+            }
+        }
+        catch (error) {
+            let rollbackFailed = false;
+            for (const file of written) {
+                try {
+                    unlinkSync(file);
+                }
+                catch (e) {
+                    if ((e as NodeJS.ErrnoException).code !== 'ENOENT')
+                        rollbackFailed = true;
                 }
             }
-            catch (e) {
-                errorCode = e instanceof AppError ? e.code : 'STORAGE_UNAVAILABLE';
-            }
-            if (bytes && !errorCode)
-                atomicFile(this.safe(`${token}-stage.bin`), bytes);
-            atomicFile(this.safe(`${token}-stage.json`), Buffer.from(JSON.stringify({ owner: this.owner(), epoch: this.store.currentEpoch, x: this.clock() + 300000, source, errorCode, consumed: false })));
-            tokens.push(token);
+            if (rollbackFailed)
+                throw new AppError('STORAGE_UNAVAILABLE');
+            throw error;
         }
         return { tokens };
     }

@@ -3,17 +3,78 @@ import {
   codePointLength,
   exceedsPayloadLimit,
   hasControlCharacters,
+  hasSparseArray,
   isBoundedString,
+  isDenseArray,
   isPlainRecord,
   isSafeIntegerInRange,
   isUuidV4,
   validateObjectKeys,
 } from '../../src/shared/validation';
 import { MAX_IPC_PAYLOAD_BYTES } from '../../src/shared/constants';
+import { CHANNEL_SPECS } from '../../src/shared/ipc';
+import { validateIpcRequest } from '../../src/main/ipc/validate-request';
+import { canonicalJson } from '../../src/main/services/canonical';
 
 const UUID = '3f2504e0-4f89-41d3-9a0c-0305e82c3301';
 
 describe('运行时校验原语', () => {
+  it('稠密数组要求索引自身存在，允许显式 undefined', () => {
+    const inherited = new Array<unknown>(1);
+    Object.setPrototypeOf(inherited, Object.assign(Object.create(Array.prototype), { 0: 'inherited' }));
+    expect(isDenseArray([])).toBe(true);
+    expect(isDenseArray([undefined, 'a'])).toBe(true);
+    expect(isDenseArray([, 'a'])).toBe(false);
+    expect(isDenseArray(inherited)).toBe(false);
+    expect(isDenseArray({ 0: 'a', length: 1 })).toBe(false);
+  });
+
+  it('在循环引用中继续检查嵌套数组', () => {
+    const nested: unknown[] = [];
+    const value = { nested };
+    nested.push(value, { values: [undefined] });
+    expect(hasSparseArray(value)).toBe(false);
+    nested.push({ values: [1, , 3] });
+    expect(hasSparseArray(value)).toBe(true);
+  });
+
+  it('IPC 拒绝包含稀疏数组的请求', () => {
+    const request = {
+      contractVersion: 'bookkeep.v1',
+      requestId: UUID,
+      dataEpoch: UUID,
+      payload: { paths: ['C:/test.png'] },
+    };
+    expect(validateIpcRequest(CHANNEL_SPECS.imageDrop, request).payload).toEqual(request.payload);
+    expect(() => validateIpcRequest(CHANNEL_SPECS.imageDrop, {
+      ...request,
+      payload: { paths: [, 'C:/test.png'] },
+    })).toThrow(expect.objectContaining({
+      code: 'PAYLOAD_INVALID',
+      fieldErrors: [{ path: 'request', code: 'SPARSE_ARRAY' }],
+    }));
+  });
+
+  it('直接调用导入与导出载荷校验也拒绝稀疏数组', () => {
+    const drop = CHANNEL_SPECS.imageDrop.request.validatePayload!;
+    expect(drop({ paths: ['C:/test.png'] })).toEqual([]);
+    expect(drop({ paths: [, 'C:/test.png'] })).toHaveLength(1);
+
+    const csv = CHANNEL_SPECS.maintenanceCsv.request.validatePayload!;
+    const filter = { dateStart: null, dateEnd: null, nameQuery: null, deleted: 'active' };
+    expect(csv({ filter: { ...filter, categoryIds: ['cat_food'] }, snapshotRevision: null })).toEqual([]);
+    expect(csv({ filter: { ...filter, categoryIds: [, 'cat_food'] }, snapshotRevision: null })).toHaveLength(1);
+  });
+
+  it('规范 JSON 将数组空位和 undefined 序列化为 null', () => {
+    const first = canonicalJson([, 'a']);
+    const middle = canonicalJson([1, , 3]);
+    expect(first).toBe('[null,"a"]');
+    expect(middle).toBe('[1,null,3]');
+    expect(JSON.parse(first)).toEqual([null, 'a']);
+    expect(JSON.parse(middle)).toEqual([1, null, 3]);
+    expect(canonicalJson([undefined])).toBe('[null]');
+  });
   it('只接受普通对象', () => {
     expect(isPlainRecord({})).toBe(true);
     expect(isPlainRecord(Object.create(null))).toBe(true);

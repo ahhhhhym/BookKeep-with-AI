@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { randomUUID } from 'node:crypto';
-import { existsSync, writeFileSync } from 'node:fs';
+import { existsSync, readdirSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import sharp from 'sharp';
 import { LedgerStore } from '../../../src/main/services/ledger-store';
@@ -41,6 +41,49 @@ describe('S10 content validation, restricted storage and preprocessing',()=>{
     expect(store.withImports(false,c=>c.db.prepare<{n:number}>('SELECT count(*) n FROM image_asset').get()!.n)).toBe(0);
   });
   it('accepts longest-edge boundary8192 and rejects batch21 without partial tokens',async()=>{const bytes=await sharp({create:{width:8192,height:1,channels:3,background:'#123456'}}).png().toBuffer();expect((await inspectImage(bytes)).width).toBe(8192);expect(()=>images.select(Array(21).fill('C:/not-used'),'drop')).toThrowError('BATCH_LIMIT');});
+  describe('stage quotas', () => {
+    const stageFiles = () => store.withImports(false, ctx => readdirSync(ctx.directory)
+      .filter(name => name.endsWith('-stage.json') || name.endsWith('-stage.bin')).sort());
+    const selectedFile = () => {
+      const file = path.join(layout.root, 'selected.png');
+      writeFileSync(file, Buffer.alloc(8));
+      return file;
+    };
+
+    it('reclaims expired stages and both quotas on the next select', () => {
+      let now = 100;
+      const service = new ImageService(store, () => 1, () => now, { maxStageFiles: 1, maxStageBytes: 8 });
+      const file = selectedFile();
+      const first = service.select([file], 'selection').tokens[0]!;
+      now += 300001;
+      const next = service.select([file], 'drop').tokens[0]!;
+      expect(next).not.toBe(first);
+      expect(stageFiles()).toEqual([`${next}-stage.bin`, `${next}-stage.json`]);
+    });
+
+    it.each([
+      { maxStageFiles: 2, maxStageBytes: 24 },
+      { maxStageFiles: 3, maxStageBytes: 16 },
+    ])('leaves existing stages intact on quota failure with %o', limits => {
+      const service = new ImageService(store, () => 1, () => 100, limits);
+      const file = selectedFile();
+      const first = service.select([file], 'selection').tokens[0]!;
+      expect(() => service.select([file, file], 'drop')).toThrow('STORAGE_FULL');
+      expect(stageFiles()).toEqual([`${first}-stage.bin`, `${first}-stage.json`]);
+    });
+
+    it('counts a read failure as one stage and zero bytes, then reclaims it after consumption', async () => {
+      const service = new ImageService(store, () => 1, () => 100, { maxStageFiles: 1, maxStageBytes: 8 });
+      const { tokens } = service.select(['relative.png'], 'drop');
+      expect(stageFiles()).toEqual([`${tokens[0]}-stage.json`]);
+      const file = selectedFile();
+      expect(() => service.select([file], 'selection')).toThrow('STORAGE_FULL');
+      const result = await service.import({ selectionTokens: tokens, retention: 'keep_original' }, randomUUID());
+      expect(result.results[0]?.errorCode).toBe('IMAGE_FORMAT');
+      const next = service.select([file], 'selection').tokens[0]!;
+      expect(stageFiles()).toEqual([`${next}-stage.bin`, `${next}-stage.json`]);
+    });
+  });
   it('per-file failures preserve successful items and batch receipt replays after restart without reconsuming',async()=>{
     const good=path.join(layout.root,'good.png'),bad=path.join(layout.root,'bad.png');writeFileSync(good,await sharp({create:{width:30,height:20,channels:3,background:'#eee'}}).png().toBuffer());writeFileSync(bad,'not a png');
     const selection=images.select([good,bad],'drop');const input={selectionTokens:selection.tokens,retention:'keep_original' as const};const id=randomUUID();const first=await images.import(input,id);expect(first.results.map(r=>r.errorCode)).toEqual([null,'IMAGE_FORMAT']);
