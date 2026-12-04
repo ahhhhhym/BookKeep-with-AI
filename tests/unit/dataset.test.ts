@@ -1,5 +1,5 @@
-import { afterEach, describe, expect, it } from 'vitest';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync } from 'node:fs';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
@@ -16,6 +16,113 @@ afterEach(() => { for (const root of roots.splice(0))
     rmSync(root, { recursive: true, force: true }); });
 const exportCmd = (versionId: string, extra: Record<string, unknown> = {}) => ({ op: 'export' as const, versionId, sampleIds: null, includeImages: true, purpose: 'future_training' as const, recipient: 'local-selftest', confirmed: true as const, ...extra });
 function snapshot(h: ReturnType<typeof harness>) { return JSON.parse(readFileSync(path.join(h.env.root, 'datasets', LEDGER, 'state.json'), 'utf8')); }
+describe('native dataset save', () => {
+    function setupSave() {
+        const h = setup();
+        const sample = h.sample();
+        const command = exportCmd(h.version([sample.id]));
+        const id = h.command(command).artifactId as string;
+        const directory = path.join(h.env.root, 'selected');
+        mkdirSync(directory);
+        return { h, sample, command, id, directory, target: path.join(directory, 'BookKeepAI-dataset-' + id) };
+    }
+
+    it('saves verified files once and replays only the same artifact', async () => {
+        const { h, command, id, directory, target } = setupSave();
+        const choose = vi.fn(async () => directory);
+        const mutationId = randomUUID();
+        await expect(h.service.saveArtifact(id, choose, mutationId)).resolves.toEqual({ saved: true });
+        for (const file of h.service.artifactFiles(id)) {
+            const saved = readFileSync(path.join(target, file.relative));
+            expect(saved).toEqual(file.bytes);
+            expect(bytesHash(saved)).toBe(bytesHash(file.bytes));
+        }
+        await expect(h.service.saveArtifact(id, choose, mutationId)).resolves.toEqual({ saved: true });
+        const other = h.command(command).artifactId as string;
+        await expect(h.service.saveArtifact(other, choose, mutationId)).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
+        await expect(h.service.saveArtifact(id, choose, randomUUID())).rejects.toMatchObject({ code: 'EXPORT_FAILED' });
+        expect(choose).toHaveBeenCalledTimes(2);
+        expect(readdirSync(directory)).toEqual([path.basename(target)]);
+    });
+
+    it('shares the in-flight save and rejects a concurrent dialog or conflicting artifact', async () => {
+        const { h, command, id, directory } = setupSave();
+        const other = h.command(command).artifactId as string;
+        const mutationId = randomUUID();
+        let select!: (directory: string) => void;
+        const selection = new Promise<string>(resolve => { select = resolve; });
+        const choose = vi.fn(() => selection);
+        const pending = h.service.saveArtifact(id, choose, mutationId);
+        const replay = h.service.saveArtifact(id, choose, mutationId);
+        select(directory);
+        await Promise.all([
+            expect(h.service.saveArtifact(id, choose, randomUUID())).rejects.toMatchObject({ code: 'STATE_CONFLICT' }),
+            expect(h.service.saveArtifact(other, choose, mutationId)).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' }),
+            expect(pending).resolves.toEqual({ saved: true }),
+            expect(replay).resolves.toEqual({ saved: true }),
+        ]);
+        expect(choose).toHaveBeenCalledTimes(1);
+    });
+
+    it('allows retry with the same mutation after cancelling', async () => {
+        const { h, id, directory } = setupSave();
+        const mutationId = randomUUID();
+        await expect(h.service.saveArtifact(id, async () => null, mutationId)).resolves.toEqual({ saved: false });
+        expect(readdirSync(directory)).toEqual([]);
+        await expect(h.service.saveArtifact(id, async () => directory, mutationId)).resolves.toEqual({ saved: true });
+    });
+
+    it('honors withdrawal while the directory picker is open', async () => {
+        const { h, sample, id, directory } = setupSave();
+        await expect(h.service.saveArtifact(id, async () => {
+            h.command({ op: 'withdraw', sampleId: sample.id, reason: 'human' });
+            return directory;
+        }, randomUUID())).rejects.toMatchObject({ code: 'DATASET_WITHDRAWN' });
+        expect(readdirSync(directory)).toEqual([]);
+    });
+
+    it('rejects an epoch change while the directory picker is open', async () => {
+        const { h, id, directory } = setupSave();
+        await expect(h.service.saveArtifact(id, async () => {
+            h.setEpoch(randomUUID());
+            return directory;
+        }, randomUUID())).rejects.toMatchObject({ code: 'STALE_EPOCH' });
+        expect(readdirSync(directory)).toEqual([]);
+    });
+
+    it('rejects a junction selected as the save directory', async () => {
+        const { h, id, directory } = setupSave();
+        const junction = path.join(h.env.root, 'junction');
+        symlinkSync(directory, junction, 'junction');
+        await expect(h.service.saveArtifact(id, async () => junction, randomUUID()))
+            .rejects.toMatchObject({ code: 'EXPORT_FAILED' });
+        expect(readdirSync(directory)).toEqual([]);
+    });
+
+    it('cleans up a staged export on a same-size hash mismatch and allows retry', async () => {
+        const { h, id, directory, target } = setupSave();
+        const source = path.join(h.env.root, 'datasets', LEDGER, 'artifacts', id, 'manifest.json');
+        const original = readFileSync(source);
+        const mutationId = randomUUID();
+        await expect(h.service.saveArtifact(id, async () => {
+            writeFileSync(source, Buffer.alloc(original.length));
+            return directory;
+        }, mutationId)).rejects.toMatchObject({ code: 'HASH_MISMATCH' });
+        expect(readdirSync(directory)).toEqual([]);
+        writeFileSync(source, original);
+        await expect(h.service.saveArtifact(id, async () => directory, mutationId)).resolves.toEqual({ saved: true });
+        expect(readdirSync(directory)).toEqual([path.basename(target)]);
+    });
+
+    it('rejects an export over the byte budget before opening the picker', async () => {
+        const { h, id, directory } = setupSave();
+        const choose = vi.fn(async () => directory);
+        await expect(h.service.saveArtifact(id, choose, randomUUID(), { maxTotalBytes: 1 }))
+            .rejects.toMatchObject({ code: 'EXPORT_FAILED' });
+        expect(choose).not.toHaveBeenCalled();
+        expect(readdirSync(directory)).toEqual([]);
+    });
+});
 describe('S13 independent consent, snapshots and export', () => {
     it('refuses registration without dataset consent; recognition grant is not dataset grant', () => { const h = setup(), image = h.addImage(); expect(() => h.register(image, randomUUID())).toThrow('CONSENT_REQUIRED'); h.command({ op: 'consent', ...image, purpose: 'recognition', decision: 'grant', supersedesId: null, noticeVersion: DATASET_NOTICE, rights: null, runManifestHash: 'a'.repeat(64) }); expect(h.summary().samples).toHaveLength(0); expect(() => h.register(image, randomUUID())).toThrow('CONSENT_REQUIRED'); });
     it('grant does not register or invoke a provider', () => { const h = setup(); h.grant(h.addImage()); expect(h.summary().samples).toHaveLength(0); expect(h.providerCalls).toBe(0); });

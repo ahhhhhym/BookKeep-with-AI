@@ -35,7 +35,7 @@ export interface HandlerDependencies {
   readonly onRestored: () => void;
   readonly reviewOwner?: () => number|null;
   readonly dataset?: DatasetService;
-  readonly saveDataset?: (artifactId:string)=>Promise<{saved:boolean}>;
+  readonly saveDataset?: (artifactId: string, mutationId: string) => Promise<{ saved: boolean }>;
 }
 
 export function registerIpcHandlers(router: IpcRouter, deps: HandlerDependencies): void {
@@ -83,7 +83,7 @@ export function registerIpcHandlers(router: IpcRouter, deps: HandlerDependencies
   const dataset=()=>{if(!deps.dataset)throw new AppError('RECOVERY_REQUIRED');return deps.dataset;};
   router.handle(CHANNEL_SPECS.datasetRead,r=>dataset().read(r.payload));
   router.handle(CHANNEL_SPECS.datasetCommand,r=>dataset().command(r.payload.command,r.mutationId!));
-  router.handle(CHANNEL_SPECS.datasetSave,r=>{dataset();if(!deps.saveDataset)throw new AppError('NOT_IMPLEMENTED');return deps.saveDataset(r.payload.artifactId);});
+  router.handle(CHANNEL_SPECS.datasetSave,r=>{dataset();if(!deps.saveDataset)throw new AppError('NOT_IMPLEMENTED');return deps.saveDataset(r.payload.artifactId,r.mutationId!);});
   router.handle(CHANNEL_SPECS.imageSelect, async () => deps.images.select(await deps.selectImages(), 'selection'));
   router.handle(CHANNEL_SPECS.imageDrop, r => deps.images.select(r.payload.paths,'drop'));
   router.handle(CHANNEL_SPECS.imageImport, r => deps.images.import(r.payload,r.mutationId!));

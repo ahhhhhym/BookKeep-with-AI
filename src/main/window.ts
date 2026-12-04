@@ -4,7 +4,9 @@ import { BrowserWindow, nativeTheme, session, type Session } from 'electron';
 import path from 'node:path';
 import { initializeAppearance, titlebarPalette, followWindowAppearance } from './appearance';
 import { APP_DISPLAY_NAME, APP_ORIGIN } from '../shared/constants';
+import { AppError } from '../shared/errors';
 import {
+  attachNavigationGuards,
   buildSecureWebPreferences,
   isAllowedNavigation,
   type SecureWebPreferences,
@@ -32,6 +34,9 @@ export function resolveRendererDir(mainDir: string): string {
 }
 
 export function createMainWindow(options: MainWindowOptions): CreatedMainWindow {
+  const target = options.devServerUrl ?? `${APP_ORIGIN}/index.html`;
+  if (!isAllowedNavigation(target, options.allowedOrigins)) throw new AppError('PERMISSION_DENIED');
+
   initializeAppearance();
   const preferences = buildSecureWebPreferences({
     preloadPath: options.preloadPath,
@@ -54,13 +59,7 @@ export function createMainWindow(options: MainWindowOptions): CreatedMainWindow 
 
   followWindowAppearance(window);
 
-  window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
-  window.webContents.on('will-navigate', (event, url) => {
-    if (!isAllowedNavigation(url, options.allowedOrigins)) event.preventDefault();
-  });
-  window.webContents.on('will-attach-webview', (event) => event.preventDefault());
-
-  const target = options.devServerUrl ?? `${APP_ORIGIN}/index.html`;
+  attachNavigationGuards(window.webContents, options.allowedOrigins);
   void window.loadURL(target);
 
   return { window, preferences };

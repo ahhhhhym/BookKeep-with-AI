@@ -3,8 +3,7 @@
 import { app, BrowserWindow, dialog, safeStorage, session, powerMonitor, shell } from 'electron';
 import {randomUUID} from 'node:crypto';
 import {CloseHandshake} from './services/window-close-guard';
-import { DEV_SERVER_ORIGIN } from '../shared/csp';
-import { APP_DISPLAY_NAME, APP_ORIGIN } from '../shared/constants';
+import { APP_DISPLAY_NAME } from '../shared/constants';
 import { AppError } from '../shared/errors';
 import { capturePages } from './capture';
 import { createIpcRouter } from './ipc/registry';
@@ -21,9 +20,8 @@ import { MaintenanceService } from './services/maintenance-service';
 import { ReviewActivityService } from './services/review-activity';
 import { createDatasetService } from './services/dataset/integration';
 import type { DatasetService } from './services/dataset/store';
-import { mkdirSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
-import { isAllowedNavigation } from './security/window-options';
+import { allowedRendererOrigins, attachNavigationGuards, resolveDevServerUrl } from './security/window-options';
 import {
   createMainWindow,
   hardenSession,
@@ -45,8 +43,8 @@ if (captureDir) {
   // 截图模式禁用硬件加速，避免无显示环境下 GPU 进程异常影响退出码。
   app.disableHardwareAcceleration();
 }
-const devServerUrl = process.env.BOOKKEEP_DEV_SERVER_URL?.trim() === DEV_SERVER_ORIGIN ? DEV_SERVER_ORIGIN : null;
-const allowedOrigins = devServerUrl ? [new URL(devServerUrl).origin] : [APP_ORIGIN];
+const devServerUrl = resolveDevServerUrl(process.env.BOOKKEEP_DEV_SERVER_URL, app.isPackaged);
+const allowedOrigins = allowedRendererOrigins(devServerUrl);
 const storage = resolveStorageLayout(process.env);
 
 let mainWindow: BrowserWindow | null = null;
@@ -62,11 +60,7 @@ if (storage.ok) {
 registerAppScheme();
 
 function hardenWebContents(contents: Electron.WebContents): void {
-  contents.setWindowOpenHandler(() => ({ action: 'deny' }));
-  contents.on('will-navigate', (event, url) => {
-    if (!isAllowedNavigation(url, allowedOrigins)) event.preventDefault();
-  });
-  contents.on('will-attach-webview', (event) => event.preventDefault());
+  attachNavigationGuards(contents, allowedOrigins);
 }
 
 function waitForRenderer(window: BrowserWindow, timeoutMs = 30_000): Promise<boolean> {
@@ -199,17 +193,15 @@ async function bootstrap(): Promise<void> {
     closeGuard,openBillingDocs:()=>shell.openExternal('https://api-docs.deepseek.com/zh-cn/quick_start/pricing/'),
     maintenance,activity,
     dataset:dataset??undefined,
-    saveDataset:async artifactId=>{
-      if(!dataset)throw new AppError('RECOVERY_REQUIRED');
-      const files=dataset.artifactFiles(artifactId);
-      const result=await dialog.showOpenDialog(mainWindow!,{title:'选择数据集保存目录（将在其中建立独立导出文件夹）',properties:['openDirectory','createDirectory']});
-      if(result.canceled||!result.filePaths[0])return {saved:false};
-      // A fresh directory avoids overwriting any existing user file. Recheck authorization after the native dialog.
-      const current=dataset.artifactFiles(artifactId);
-      if(current.length!==files.length)throw new AppError('DATASET_INVALID');
-      const target=path.join(result.filePaths[0],'BookKeepAI-dataset-'+artifactId);mkdirSync(target);
-      for(const file of current){const out=path.join(target,file.relative);mkdirSync(path.dirname(out),{recursive:true});writeFileSync(out,file.bytes,{flag:'wx'});}
-      return {saved:true};
+    saveDataset: async (artifactId, mutationId) => {
+      if (!dataset) throw new AppError('RECOVERY_REQUIRED');
+      return dataset.saveArtifact(artifactId, async () => {
+        const result = await dialog.showOpenDialog(mainWindow!, {
+          title: '选择数据集保存目录（将在其中建立独立导出文件夹）',
+          properties: ['openDirectory', 'createDirectory'],
+        });
+        return result.canceled ? null : result.filePaths[0] ?? null;
+      }, mutationId);
     },
     store,
     reviewOwner:()=>mainWindow?.webContents.id??null,

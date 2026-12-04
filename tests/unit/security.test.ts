@@ -1,11 +1,13 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { APP_ORIGIN } from '../../src/shared/constants';
-import { REQUIRED_PRODUCTION_DIRECTIVES, buildContentSecurityPolicy } from '../../src/shared/csp';
+import { DEV_SERVER_ORIGIN, REQUIRED_PRODUCTION_DIRECTIVES, buildContentSecurityPolicy } from '../../src/shared/csp';
 import {
   allowedRendererOrigins,
+  attachNavigationGuards,
   buildSecureWebPreferences,
   frameOrigin,
   isAllowedNavigation,
+  resolveDevServerUrl,
 } from '../../src/main/security/window-options';
 
 describe('窗口安全选项', () => {
@@ -48,6 +50,37 @@ describe('内容安全策略', () => {
 });
 
 describe('来源与导航白名单', () => {
+  it('打包版忽略开发服务器环境变量，开发版只接受指定来源', () => {
+    expect(resolveDevServerUrl(DEV_SERVER_ORIGIN, true)).toBeNull();
+    expect(resolveDevServerUrl(DEV_SERVER_ORIGIN, false)).toBe(DEV_SERVER_ORIGIN);
+    expect(resolveDevServerUrl(` ${DEV_SERVER_ORIGIN} `, false)).toBe(DEV_SERVER_ORIGIN);
+    for (const value of [undefined, '', DEV_SERVER_ORIGIN + '/', 'http://localhost:5273', 'https://example.com']) {
+      expect(resolveDevServerUrl(value, false)).toBeNull();
+    }
+  });
+
+  it('拦截白名单外的导航和重定向，并拒绝新窗口及 webview', () => {
+    type Listener = (event: { preventDefault(): void; url?: string }, url: string) => void;
+    const on = vi.fn<(name: string, listener: Listener) => void>();
+    const setWindowOpenHandler = vi.fn<(handler: () => { action: 'deny' }) => void>();
+    attachNavigationGuards({ on, setWindowOpenHandler }, allowedRendererOrigins(null));
+    expect(setWindowOpenHandler.mock.calls[0][0]()).toEqual({ action: 'deny' });
+    const handlers = new Map(on.mock.calls.map(([name, listener]) => [name, listener]));
+    for (const name of ['will-navigate', 'will-redirect']) {
+      const preventDefault = vi.fn();
+      const handler = handlers.get(name)!;
+      handler({ preventDefault }, `${APP_ORIGIN}/index.html`);
+      handler({ preventDefault, url: `${APP_ORIGIN}/index.html` }, '');
+      expect(preventDefault).not.toHaveBeenCalled();
+      handler({ preventDefault }, 'https://example.com/');
+      handler({ preventDefault, url: 'https://example.com/' }, '');
+      expect(preventDefault).toHaveBeenCalledTimes(2);
+    }
+    const preventDefault = vi.fn();
+    handlers.get('will-attach-webview')!({ preventDefault }, `${APP_ORIGIN}/index.html`);
+    expect(preventDefault).toHaveBeenCalledOnce();
+  });
+
   it('自定义协议来源按 scheme+host 归一化', () => {
     expect(frameOrigin(`${APP_ORIGIN}/index.html`)).toBe(APP_ORIGIN);
     expect(frameOrigin('http://127.0.0.1:5273/')).toBe('http://127.0.0.1:5273');
