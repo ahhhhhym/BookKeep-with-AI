@@ -7,9 +7,12 @@
  */
 
 import type { DateGroupView, TransactionFilter } from '../../shared/entities';
+import { AppError } from '../../shared/errors';
 import { normalizeText } from '../../shared/text';
 import { deletedFilterSql, mapTransaction, type TransactionRow } from './rows';
 import type { SqliteDb } from './sqlite';
+
+export const MAX_TOTAL_FEN = 9_223_372_036_854_775_807n;
 
 const TX_COLUMNS = `t.id, t.ledger_id, t.amount_fen, t.currency, t.occurred_date, t.occurred_time,
   t.time_precision, t.name, t.category_id, t.merchant, t.note, t.source, t.source_candidate_id,
@@ -55,12 +58,13 @@ function buildWhere(ledgerId: string, filter: TransactionFilter): WhereClause {
 }
 
 function normalizeFenString(value: string | null): string {
-  if (value === null || value.length === 0) return '0';
-  try {
-    return BigInt(value).toString();
-  } catch {
-    return '0';
+  if (value === null) return '0';
+  if (!/^\d+$/.test(value)) {
+    throw new AppError('INTEGRITY_ERROR', { details: { reason: 'AMOUNT_AGGREGATE_INVALID' } });
   }
+  const amount = BigInt(value);
+  if (amount > MAX_TOTAL_FEN) throw new AppError('AMOUNT_TOTAL_OVERFLOW');
+  return amount.toString();
 }
 
 const LIST_ORDER = `t.occurred_date DESC,
@@ -75,54 +79,61 @@ export function queryTransactions(
   filter: TransactionFilter,
   page: TransactionQueryPage,
 ): TransactionPageData {
-  const where = buildWhere(ledgerId, filter);
-  const countRow = db
-    .prepare<{ count: number; total_text: string | null }>(
-      `SELECT COUNT(*) AS count, CAST(COALESCE(SUM(t.amount_fen), 0) AS TEXT) AS total_text
-         FROM "transaction" t WHERE ${where.sql}`,
-    )
-    .get(...where.params);
-  const totalCount = countRow?.count ?? 0;
-  const filteredTotalFen = normalizeFenString(countRow?.total_text ?? null);
-
-  const rows =
-    page.limit > 0
-      ? db
-          .prepare<TransactionRow>(
-            `SELECT ${TX_COLUMNS}
-               FROM "transaction" t
-              WHERE ${where.sql}
-              ORDER BY ${LIST_ORDER}
-              LIMIT ? OFFSET ?`,
-          )
-          .all(...where.params, page.limit, page.offset)
-      : [];
-
-  const pageDates = [...new Set(rows.map((row) => row.occurred_date))];
-  const dateGroups: DateGroupView[] = [];
-  if (pageDates.length > 0) {
-    const placeholders = pageDates.map(() => '?').join(', ');
-    const groupRows = db
-      .prepare<{ occurred_date: string; count: number; total_text: string }>(
-        `SELECT t.occurred_date AS occurred_date,
-                COUNT(*) AS count,
-                CAST(SUM(t.amount_fen) AS TEXT) AS total_text
-           FROM "transaction" t
-          WHERE ${where.sql} AND t.occurred_date IN (${placeholders})
-          GROUP BY t.occurred_date
-          ORDER BY t.occurred_date DESC`,
+  try {
+    const where = buildWhere(ledgerId, filter);
+    const countRow = db
+      .prepare<{ count: number; total_text: string | null }>(
+        `SELECT COUNT(*) AS count, CAST(COALESCE(SUM(t.amount_fen), 0) AS TEXT) AS total_text
+           FROM "transaction" t WHERE ${where.sql}`,
       )
-      .all(...where.params, ...pageDates);
-    for (const row of groupRows) {
-      dateGroups.push({
-        date: row.occurred_date,
-        count: row.count,
-        totalFen: normalizeFenString(row.total_text),
-      });
-    }
-  }
+      .get(...where.params);
+    const totalCount = countRow?.count ?? 0;
+    const filteredTotalFen = normalizeFenString(countRow?.total_text ?? null);
 
-  return { rows, totalCount, filteredTotalFen, dateGroups };
+    const rows =
+      page.limit > 0
+        ? db
+            .prepare<TransactionRow>(
+              `SELECT ${TX_COLUMNS}
+                 FROM "transaction" t
+                WHERE ${where.sql}
+                ORDER BY ${LIST_ORDER}
+                LIMIT ? OFFSET ?`,
+            )
+            .all(...where.params, page.limit, page.offset)
+        : [];
+
+    const pageDates = [...new Set(rows.map((row) => row.occurred_date))];
+    const dateGroups: DateGroupView[] = [];
+    if (pageDates.length > 0) {
+      const placeholders = pageDates.map(() => '?').join(', ');
+      const groupRows = db
+        .prepare<{ occurred_date: string; count: number; total_text: string }>(
+          `SELECT t.occurred_date AS occurred_date,
+                  COUNT(*) AS count,
+                  CAST(SUM(t.amount_fen) AS TEXT) AS total_text
+             FROM "transaction" t
+            WHERE ${where.sql} AND t.occurred_date IN (${placeholders})
+            GROUP BY t.occurred_date
+            ORDER BY t.occurred_date DESC`,
+        )
+        .all(...where.params, ...pageDates);
+      for (const row of groupRows) {
+        dateGroups.push({
+          date: row.occurred_date,
+          count: row.count,
+          totalFen: normalizeFenString(row.total_text),
+        });
+      }
+    }
+
+    return { rows, totalCount, filteredTotalFen, dateGroups };
+  } catch (error) {
+    if (error instanceof Error && error.message.includes('integer overflow')) {
+      throw new AppError('AMOUNT_TOTAL_OVERFLOW');
+    }
+    throw error;
+  }
 }
 
 export function mapTransactionRows(rows: readonly TransactionRow[]) {

@@ -56,7 +56,7 @@ import {
   mapTransaction,
   type CategoryRow as CategoryRowType,
 } from '../db/rows';
-import { runInTransaction, type SqliteDb } from '../db/sqlite';
+import { runInTransaction, translateSqliteError, type SqliteDb } from '../db/sqlite';
 import { queryTransactions } from '../db/transaction-query';
 import {
   countTransactions,
@@ -165,16 +165,27 @@ function runMutation<T extends { replayed: boolean; committedRevision: number }>
       if (existing.payload_hash !== payloadHash) {
         throw new AppError('IDEMPOTENCY_CONFLICT', { details: { operation } });
       }
-      const stored = JSON.parse(existing.result_snapshot_json) as T & {
-        committedRevision?: number;
-      };
-      const committedRevision =
-        typeof stored.committedRevision === 'number'
-          ? stored.committedRevision
-          : existing.revision_at_commit;
+      const committedRevision = existing.revision_at_commit;
+      if (!isSafeIntegerInRange(committedRevision, 0, Number.MAX_SAFE_INTEGER)) {
+        throw new AppError('INTEGRITY_ERROR', { details: { reason: 'RECEIPT_REVISION_INVALID' } });
+      }
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(existing.result_snapshot_json);
+      } catch {
+        throw new AppError('INTEGRITY_ERROR', { details: { reason: 'RECEIPT_SNAPSHOT_INVALID' } });
+      }
+      if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+        throw new AppError('INTEGRITY_ERROR', { details: { reason: 'RECEIPT_SNAPSHOT_INVALID' } });
+      }
+      const stored = parsed as Omit<T, 'committedRevision'> & { committedRevision?: unknown };
+      // 已校验收据列为非负安全整数，严格相等也保证快照字段有效。
+      if (stored.committedRevision !== undefined && stored.committedRevision !== committedRevision) {
+        throw new AppError('INTEGRITY_ERROR', { details: { reason: 'RECEIPT_REVISION_INVALID' } });
+      }
       // 回放返回原提交的 committedRevision；当前账本水位由 store 独立读取，绝不写回。
       return {
-        data: { ...stored, committedRevision, replayed: true },
+        data: { ...(parsed as T), committedRevision, replayed: true },
         revision: committedRevision,
         replayed: true,
       };
@@ -1015,32 +1026,50 @@ export function listTransactions(
 ): TransactionListResult {
   const filter = normalizeFilter(input.filter);
   const page = validatePage(input.page);
-  const revision = readDataRevision(ctx.db, ctx.ledgerId);
-  const scopeHash = scopeHashOf(filter);
-  const offset = page.cursor === null ? 0 : decodeCursor(ctx, page.cursor, revision, scopeHash);
-  const pageData = queryTransactions(ctx.db, ctx.ledgerId, filter, { offset, limit: page.limit });
-  const nextOffset = offset + pageData.rows.length;
-  const nextCursor =
-    nextOffset < pageData.totalCount
-      ? ctx.cursorCodec.sign({
-          v: 1,
-          e: ctx.epoch,
-          r: revision,
-          s: scopeHash,
-          o: nextOffset,
-          x: ctx.clock() + CURSOR_TTL_MS,
-        })
-      : null;
-  const dateGroups: DateGroupView[] = pageData.dateGroups;
-  return {
-    items: pageData.rows.map(mapTransaction),
-    nextCursor,
-    totalCount: pageData.totalCount,
-    snapshotRevision: revision,
-    filteredTotalFen: pageData.filteredTotalFen,
-    dateGroups,
-    filterEcho: filter,
-  };
+  let began = false;
+  try {
+    if (!ctx.db.inTransaction) {
+      ctx.db.exec('BEGIN DEFERRED');
+      began = true;
+    }
+    const revision = readDataRevision(ctx.db, ctx.ledgerId);
+    const scopeHash = scopeHashOf(filter);
+    const offset = page.cursor === null ? 0 : decodeCursor(ctx, page.cursor, revision, scopeHash);
+    const pageData = queryTransactions(ctx.db, ctx.ledgerId, filter, { offset, limit: page.limit });
+    const nextOffset = offset + pageData.rows.length;
+    const nextCursor =
+      nextOffset < pageData.totalCount
+        ? ctx.cursorCodec.sign({
+            v: 1,
+            e: ctx.epoch,
+            r: revision,
+            s: scopeHash,
+            o: nextOffset,
+            x: ctx.clock() + CURSOR_TTL_MS,
+          })
+        : null;
+    const dateGroups: DateGroupView[] = pageData.dateGroups;
+    const result = {
+      items: pageData.rows.map(mapTransaction),
+      nextCursor,
+      totalCount: pageData.totalCount,
+      snapshotRevision: revision,
+      filteredTotalFen: pageData.filteredTotalFen,
+      dateGroups,
+      filterEcho: filter,
+    };
+    if (began) ctx.db.exec('COMMIT');
+    return result;
+  } catch (error) {
+    if (began) {
+      try { ctx.db.exec('ROLLBACK'); } catch { /* 保留原始错误。 */ }
+    }
+    if (error instanceof AppError) throw error;
+    if (error instanceof Error && error.message.includes('integer overflow')) {
+      throw new AppError('AMOUNT_TOTAL_OVERFLOW');
+    }
+    throw translateSqliteError(error);
+  }
 }
 
 export const LEDGER_CONTRACT_VERSION = 'bookkeep.v1';

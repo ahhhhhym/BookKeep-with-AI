@@ -7,14 +7,18 @@ import type { CategoryTotal, StatisticsInput, StatisticsScope, StatisticsSeries,
 import type { LedgerServiceContext } from './ledger-service';
 import { readDataRevision } from '../db/ledger-repo';
 import { translateSqliteError } from '../db/sqlite';
+import { MAX_TOTAL_FEN } from '../db/transaction-query';
 import { hashPayload } from './canonical';
 
-export const MAX_TOTAL_FEN = 9_223_372_036_854_775_807n;
+export { MAX_TOTAL_FEN };
 export function checkedTotal(values: Iterable<string>): bigint {
   let total = 0n;
   for (const value of values) {
+    if (!/^\d+$/.test(value)) {
+      throw new AppError('INTEGRITY_ERROR', { details: { reason: 'AMOUNT_AGGREGATE_INVALID' } });
+    }
     total += BigInt(value);
-    if (total < 0n || total > MAX_TOTAL_FEN) throw new AppError('AMOUNT_TOTAL_OVERFLOW');
+    if (total > MAX_TOTAL_FEN) throw new AppError('AMOUNT_TOTAL_OVERFLOW');
   }
   return total;
 }
@@ -60,6 +64,12 @@ function categories(ctx: LedgerServiceContext, snapshot: Snapshot, month: string
   const { scope, where, params } = snapshot;
   const rows = ctx.db.prepare<{ categoryId: string; name: string; iconKey: string; totalFen: string }>(`SELECT t.category_id AS categoryId, c.name, c.icon_key AS iconKey, CAST(SUM(t.amount_fen) AS TEXT) AS totalFen FROM "transaction" t JOIN category c ON c.id=t.category_id AND c.ledger_id=t.ledger_id WHERE ${where}${month ? ' AND substr(t.occurred_date,1,7)=?' : ''} GROUP BY t.category_id ORDER BY SUM(t.amount_fen) DESC, t.category_id COLLATE BINARY ASC`).all(...params, ...(month ? [month] : []));
   const total = checkedTotal(rows.map((row) => row.totalFen));
+  const expectedTotal = month === null
+    ? snapshot.total
+    : checkedTotal(snapshot.days.filter((day) => day.date.slice(0, 7) === month).map((day) => day.amount));
+  if (total !== expectedTotal) {
+    throw new AppError('INTEGRITY_ERROR', { details: { reason: 'CATEGORY_TOTAL_MISMATCH' } });
+  }
   const items: CategoryTotal[] = rows.map((row) => ({ ...row, ratioPercent: roundedRatio(BigInt(row.totalFen) * 10_000n, total) }));
   return { scope, totalFen: total.toString(), items: month ? items.slice(0, 3) : items };
 }

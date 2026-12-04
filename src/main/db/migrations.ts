@@ -358,13 +358,21 @@ function verifyAppliedChecksums(
   currentVersion: number,
   migrations: readonly Migration[],
 ): void {
+  if (!tableExists(db, 'migration_record')) {
+    throw new AppError('INTEGRITY_ERROR', { details: { reason: 'SCHEMA_TABLES_MISSING' } });
+  }
   const rows = db
     .prepare<CompletedMigrationRow>(
       "SELECT to_version, checksum FROM migration_record WHERE status = 'completed' ORDER BY to_version",
     )
     .all();
   const byVersion = new Map<number, string>();
-  for (const row of rows) byVersion.set(row.to_version, row.checksum);
+  for (const row of rows) {
+    if (row.to_version > currentVersion) {
+      throw new AppError('INTEGRITY_ERROR', { details: { reason: 'MIGRATION_RECORD_AHEAD' } });
+    }
+    byVersion.set(row.to_version, row.checksum);
+  }
   for (const migration of migrations) {
     if (migration.version > currentVersion) continue;
     const recorded = byVersion.get(migration.version);
@@ -473,8 +481,12 @@ export function migrateDatabase(db: SqliteDb, options: MigrateOptions): MigrateR
       details: { reason: `DB_SCHEMA_${meta.dbSchemaVersion}`, step: 'startup' },
     });
   }
-  if (readUserVersion(db) > latest) {
+  const userVersion = readUserVersion(db);
+  if (userVersion > latest) {
     throw new AppError('SCHEMA_TOO_NEW', { details: { reason: 'USER_VERSION_TOO_NEW' } });
+  }
+  if (userVersion !== meta.dbSchemaVersion) {
+    throw new AppError('INTEGRITY_ERROR', { details: { reason: 'USER_VERSION_MISMATCH' } });
   }
 
   if (meta.migrationState === 'migrating') {
