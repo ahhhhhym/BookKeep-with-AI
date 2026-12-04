@@ -450,8 +450,17 @@ function deriveMissingFields(proposal: Proposal): MissingField[] {
   return derived;
 }
 
-function evidenceCovers(proposal: Proposal, field: string): boolean {
-  return proposal.evidence.some((item) => item.field === field);
+export function evidenceCovers(proposal: Proposal, field: string, matches: (text: string) => boolean = () => true): boolean {
+  return proposal.evidence.some((item) => item.field === field && typeof item.text === 'string' && item.text.trim().length > 0 && matches(item.text));
+}
+
+export function hasTimeEvidence(proposal: Proposal): boolean {
+  if (proposal.occurredTime === null) return false;
+  const [hours, minutes] = proposal.occurredTime.split(':');
+  const hour = Number(hours) < 10 ? '0?' + Number(hours) : hours;
+  const pattern = new RegExp('(?<![\\d:：])' + hour + '(?:[:：]' + minutes + '|[时点]' + minutes + '分)(?!\\d)');
+  const matches = (text: string) => pattern.test(text);
+  return evidenceCovers(proposal, 'occurredTime', matches) || evidenceCovers(proposal, 'occurredDate', matches);
 }
 
 /**
@@ -476,6 +485,9 @@ export function normalizeCandidateOutput(output: CandidateOutput): NormalizedOut
       if (proposal[field] !== null && !evidenceCovers(proposal, field)) {
         warnings.push({ code: 'EVIDENCE_MISSING', message: `字段 ${field} 缺少来源证据。`, field });
       }
+    }
+    if ((proposal.timePrecision === 'minute' || proposal.occurredTime !== null) && !hasTimeEvidence(proposal)) {
+      warnings.push({ code: 'EVIDENCE_MISSING', message: '消费时间缺少对应的时分证据。', field: 'occurredTime' });
     }
 
     const blocking =

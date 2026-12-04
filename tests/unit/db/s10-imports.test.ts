@@ -145,7 +145,11 @@ describe('S10 persistent jobs, drafts and races',()=>{
     const rows:[number,string,string,string][]=[[1800,'2026-09-08','cat_food','午餐'],[1626,'2026-09-08','cat_fruit','购买水果'],[1000,'2026-09-08','cat_food','晚餐'],[85000,'2026-09-09','cat_repair','iPad维修'],[5554,'2026-09-09','cat_digital','iPad保护膜'],[1550,'2026-09-09','cat_food','午餐']];
     rows.forEach(([amountFen,occurredDate,categoryId,name])=>store.createTransaction(transactionInput({amountFen,occurredDate,categoryId,name}),randomUUID()));
     const snapshot=()=>['week','month','year'].map(period=>{const input={period:period as 'week'|'month'|'year',anchorDate:'2026-09-09',categoryIds:[],snapshotRevision:null};const series=store.statisticsSeries(input),summary=store.statisticsSummary(input),rank=store.statisticsTopCategories({...input,pointMonth:null});return {total:series.totalFen,points:series.points.map(p=>p.amountFen),count:summary.count,average:summary.dailyAverage,rank:rank.items,detail:period==='year'?store.statisticsTopCategories({...input,pointMonth:'2026-09'}):store.statisticsTopTransactions({...input,pointDate:'2026-09-09'})};});
-    const baseline=snapshot();const a=await prepared();await complete(a,[makeProposal({amountFen:9900,occurredDate:'2026-09-09',name:'待审餐饮9900'})]);
+    const baseline=snapshot();const a=await prepared();
+    const draft=makeProposal({amountFen:9900,occurredDate:'2026-09-09',name:'待审餐饮9900'});
+    const texts:Record<string,string>={amountFen:'¥99.00',occurredDate:'2026-09-09',name:'待审餐饮9900'};
+    draft.evidence=draft.evidence.map(item=>({...item,text:texts[item.field]??item.text}));
+    await complete(a,[draft]);
     makeQueue({execute:async()=>{throw new AppError('OUTPUT_SCHEMA_INVALID');}});const failed=queue!.start(startInput(a,'mock',true),randomUUID()).jobs[0]!;await until(()=>job(failed.id).status==='failed');
     // Compare scope-independent details: scope revision intentionally changes when drafts persist.
     const simplify=(value:unknown)=>JSON.parse(JSON.stringify(value),(k,v)=>['scope','scopeId','revision','dataRevision'].includes(k)?undefined:v);

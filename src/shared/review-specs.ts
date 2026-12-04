@@ -2,21 +2,21 @@ import type { ChannelSpec } from './ipc';
 import type { ApprovalInput, ReviewUpdate } from './review';
 import { isPlainRecord, isUuidV4 } from './validation';
 import { checkRequiredText } from './text';
-const keys=(v:unknown,required:string[],optional:string[]=[]):v is Record<string,unknown>=>isPlainRecord(v)&&required.every(k=>k in v)&&Object.keys(v).every(k=>[...required,...optional].includes(k));
+const keys=(v:unknown,required:string[],optional:readonly string[]=[]):v is Record<string,unknown>=>isPlainRecord(v)&&required.every(k=>k in v)&&Object.keys(v).every(k=>[...required,...optional].includes(k));
 const version=(v:unknown)=>Number.isSafeInteger(v)&&Number(v)>0&&Number(v)<=2147483647;
 const hash=(v:unknown)=>typeof v==='string'&&/^[a-f0-9]{64}$/.test(v);
 const reason=(v:unknown)=>checkRequiredText(v,500).ok;
 const cf=(v:unknown)=>keys(v,['amount','date','name','category','confirmedVersion','reviewDigest'])&&['amount','date','name','category'].every(k=>typeof v[k]==='boolean')&&version(v.confirmedVersion)&&hash(v.reviewDigest);
 const item=(v:unknown)=>keys(v,['id','expectedVersion','confirmation'])&&isUuidV4(v.id)&&version(v.expectedVersion)&&cf(v.confirmation);
-const editFields=['amountFen','occurredDate','occurredTime','timePrecision','name','merchant','categoryId','transactionKind','amountBasis','groupKey'];
+export const EDITABLE_FIELDS=['amountFen','occurredDate','occurredTime','timePrecision','name','merchant','categoryId','transactionKind','amountBasis','groupKey'] as const;
 function patch(v:unknown):boolean {
-  if(!keys(v,[],editFields)||!Object.keys(v).length)return false;
+  if(!keys(v,[],EDITABLE_FIELDS)||!Object.keys(v).length)return false;
   return Object.entries(v).every(([k,x])=>{
     if(x===null)return k!=='timePrecision';
     if(k==='amountFen')return Number.isSafeInteger(x);
-    if(k==='timePrecision')return ['unknown','date','minute'].includes(String(x));
-    if(k==='transactionKind')return ['expense','refund','transfer','income','failed','closed'].includes(String(x));
-    if(k==='amountBasis')return ['paid_total','line_payment'].includes(String(x));
+    if(k==='timePrecision')return typeof x==='string'&&['unknown','date','minute'].includes(x);
+    if(k==='transactionKind')return typeof x==='string'&&['expense','refund','transfer','income','failed','closed'].includes(x);
+    if(k==='amountBasis')return typeof x==='string'&&['paid_total','line_payment'].includes(x);
     if(k==='groupKey')return typeof x==='string'&&/^[\x21-\x7e]{1,64}$/.test(x);
     return typeof x==='string'&&x.length<=100;
   });
@@ -33,7 +33,7 @@ export const REVIEW_SPECS={
   const base=['id','expectedVersion','action','reason'];
   if(v.action==='edit')return keys(v,[...base,'patch'])&&patch(v.patch);
   if(v.action==='reopen')return keys(v,base);
-  if(v.action==='resolve_duplicate')return keys(v,[...base,'duplicateResolution','reviewDigest'])&&['distinct','duplicate'].includes(String(v.duplicateResolution))&&hash(v.reviewDigest);
+  if(v.action==='resolve_duplicate')return keys(v,[...base,'duplicateResolution','reviewDigest'])&&typeof v.duplicateResolution==='string'&&['distinct','duplicate'].includes(v.duplicateResolution)&&hash(v.reviewDigest);
   return v.action==='resolve_warning'&&keys(v,[...base,'warningCode','field','reviewDigest'])&&typeof v.warningCode==='string'&&v.warningCode.length<=64&&(v.field===null||typeof v.field==='string'&&v.field.length<=64)&&hash(v.reviewDigest);
  },true),
  candidateReject:spec<{id:string;expectedVersion:number;reason:string}>(REVIEW_CHANNELS.candidateReject,['id','expectedVersion','reason'],[],v=>isUuidV4(v.id)&&version(v.expectedVersion)&&reason(v.reason),true),

@@ -2,7 +2,7 @@ import {candidateReviewState,type StoredCandidateState} from '../../shared/candi
 import { randomBytes, randomUUID } from 'node:crypto';
 import { AppError, type ErrorCode } from '../../shared/errors';
 import { CANDIDATE_SCHEMA_VERSION, DEEPSEEK_MODEL, MOCK_MODEL, PROMPT_VERSION } from '../../shared/constants';
-import { normalizeCandidateOutput, parseCandidateOutput, type CandidateOutput, type ProposalWarning } from '../../shared/candidate';
+import { evidenceCovers, hasTimeEvidence, normalizeCandidateOutput, parseCandidateOutput, type CandidateOutput, type Proposal, type ProposalWarning } from '../../shared/candidate';
 import { IMPORT_PROMPT, NOTICE_VERSION, type Candidate, type CandidateQuery, type Job, type JobList, type JobQuery, type JobStatus, type ListResult, type RetryInput, type StartInput, type VersionedJob } from '../../shared/imports';
 import type { LedgerStore } from './ledger-store';
 import type { ImageService } from './image-service';
@@ -14,6 +14,7 @@ import { recognizeReceipt, type ReceiptRequest } from './providers/receipt';
 import type { SecretStore } from './settings/ai-settings';
 import type { TransportMetadata } from './providers/transport';
 import { mockProvider } from './providers/mock';
+import { findDuplicateMatches } from './duplicate-matching';
 type JobRow = {
     id: string;
     version: number;
@@ -53,6 +54,7 @@ type CandidateRow = {
     missing_json: string;
     warnings_json: string;
     duplicates_json: string;
+    resolution_json?: string;
     blocking: number;
     excluded_by_default: number;
     review_state: StoredCandidateState; deleted_at:string|null;
@@ -60,7 +62,56 @@ type CandidateRow = {
     created_at: string;
 };
 const jobDto = (r: JobRow): Job => ({ id: r.id, version: r.version, imageAssetId: r.image_asset_id, preparedHash: r.prepared_hash, status: r.status, generation: r.generation, attempt: r.attempt, totalAttempts: r.total_attempts, provider: r.provider, model: r.model, actualModel: r.actual_model, promptVersion: r.prompt_version, schemaVersion: r.schema_version, errorCode: r.error_code, startedAt: r.started_at, finishedAt: r.finished_at, nextAttemptAt: r.next_attempt_at, candidateCount: r.candidate_count, createdAt: r.created_at, needsConsent: r.needs_consent === 1, warnings: JSON.parse(r.warnings_json) });
-const candidateDto = (r: CandidateRow): Candidate => ({ id: r.id, version: r.version, jobId: r.job_id, imageAssetId: r.image_asset_id, preparedHash: r.prepared_hash, ordinal: r.ordinal, proposal: JSON.parse(r.proposal_json), current: JSON.parse(r.current_json), missingFields: JSON.parse(r.missing_json), warnings: JSON.parse(r.warnings_json), blocking: r.blocking === 1, excludedByDefault: r.excluded_by_default === 1, duplicateMatches: JSON.parse(r.duplicates_json), reviewState: candidateReviewState(r.review_state,r.deleted_at), deletedAt:r.deleted_at??null, postedTransactionId: r.posted_transaction_id, createdAt: r.created_at });
+const candidateDto = (c: ImportContext, r: CandidateRow): Candidate => {
+    const current = JSON.parse(r.current_json) as Proposal;
+    const { matches: duplicateMatches, fingerprint } = findDuplicateMatches(c, r, current);
+    const previousMatches = JSON.parse(r.duplicates_json) as Candidate['duplicateMatches'];
+    const resolution = JSON.parse(r.resolution_json ?? '{}');
+    const warnings = JSON.parse(r.warnings_json) as ProposalWarning[];
+    const missingFields = JSON.parse(r.missing_json) as Candidate['missingFields'];
+    const duplicateBlocking = duplicateMatches.length > 0 &&
+        (resolution.duplicate?.decision !== 'distinct' || resolution.duplicate.digest !== hashPayload(fingerprint));
+    // Only reuse the stored blocking flag if it could not include a historical match.
+    const draftBlocking = previousMatches.length === 0 ? r.blocking === 1 :
+        missingFields.length > 0 || r.excluded_by_default === 1 ||
+        (current.amountBasis !== 'paid_total' && current.amountBasis !== 'line_payment') ||
+        warnings.some(w => !resolution.warnings?.[`${w.code}:${w.field ?? ''}`]);
+    return { id: r.id, version: r.version, jobId: r.job_id, imageAssetId: r.image_asset_id, preparedHash: r.prepared_hash, ordinal: r.ordinal, proposal: JSON.parse(r.proposal_json), current, missingFields, warnings, blocking: draftBlocking || duplicateBlocking, excludedByDefault: r.excluded_by_default === 1, duplicateMatches, reviewState: candidateReviewState(r.review_state,r.deleted_at), deletedAt:r.deleted_at??null, postedTransactionId: r.posted_transaction_id, createdAt: r.created_at };
+};
+
+function containsDate(text: string, date: string): boolean {
+    const [year, month, day] = date.split('-').map(Number);
+    const separated = /(?<!\d)(\d{4})([-/.])(\d{1,2})\2(\d{1,2})(?!\d)/g;
+    const chinese = /(?<!\d)(\d{4})年(\d{1,2})月(\d{1,2})日/g;
+    const compact = new RegExp('(?<!\\d)' + date.replaceAll('-', '') + '(?!\\d)');
+    return compact.test(text) ||
+        [...text.matchAll(separated)].some(m => Number(m[1]) === year && Number(m[3]) === month && Number(m[4]) === day) ||
+        [...text.matchAll(chinese)].some(m => Number(m[1]) === year && Number(m[2]) === month && Number(m[3]) === day);
+}
+
+function containsAmount(text: string, fen: number): boolean {
+    for (const match of text.matchAll(/(?:[-−]?\s*[¥￥]\s*)?([-−+]?\d+(?:,\d{3})*(?:\.\d+)?)(?:\s*(元|分))?/g)) {
+        const raw = match[1]!;
+        const isNegative = /^[-−]/.test(match[0]) || /^[-−]/.test(raw);
+        if (isNegative) {
+            const prefix = text.slice(Math.max(0, (match.index ?? 0) - 6), match.index ?? 0);
+            if (/(?:优惠|满减|立减|折扣|抵扣|减免|省)\s*$/.test(prefix)) continue;
+        }
+        const token = raw.replace(/^[-−+]/, '').replaceAll(',', '');
+        const [yuan, fraction] = token.split('.');
+        const unit = match[2];
+        if (unit === '分') {
+            if (fraction === undefined && Number(yuan) === fen) return true;
+            continue;
+        }
+        const bareInteger = match[0] === raw && !isNegative && !raw.includes(',') && fraction === undefined;
+        if (bareInteger && Number(yuan) === fen) return true;
+        if (fraction === undefined || fraction.length <= 2) {
+            if (Number(yuan) * 100 + Number((fraction ?? '').padEnd(2, '0')) === fen) return true;
+        }
+    }
+    return false;
+}
 export interface RecognitionOptions {
     /** Tests inject only transport, retaining real production SQLite/scheduler. */
     execute?: (request: ReceiptRequest) => Promise<CandidateOutput>;
@@ -72,7 +123,7 @@ export interface RecognitionOptions {
     clock?: () => number;
 }
 export class RecognitionService {
-    private readonly active = new Map<string, AbortController>();
+    private readonly active = new Map<string, { controller: AbortController; generation: number }>();
     private stopped = false;
     private timer: ReturnType<typeof setTimeout> | null = null;
     private readonly codec: TokenCodec;
@@ -148,16 +199,23 @@ export class RecognitionService {
         return result;
     }
     cancel(input: VersionedJob, mutationId: string): Job {
+        let cancelledGeneration: number | null = null;
         const result = change(this.store, 'recognition.cancel', mutationId, input, c => {
             const r = this.row(input.jobId);
             this.version(r, input.expectedVersion);
             if (!['queued', 'processing'].includes(r.status))
                 throw new AppError('STATE_CONFLICT');
             c.db.prepare("UPDATE import_job SET status='cancelled',generation=generation+1,request_id=NULL,error_code='CANCELLED',finished_at=?,next_attempt_at=NULL,version=version+1,updated_at=? WHERE id=?").run(this.now(), this.now(), r.id);
+            cancelledGeneration = r.generation;
             return jobDto(this.row(r.id));
         });
-        this.active.get(input.jobId)?.abort();
-        this.pump();
+        if (cancelledGeneration !== null) {
+            const active = this.active.get(input.jobId);
+            if (active?.generation === cancelledGeneration) {
+                active.controller.abort();
+                this.pump();
+            }
+        }
         return result;
     }
     retry(input: RetryInput, mutationId: string, resume = false): Job {
@@ -221,7 +279,7 @@ export class RecognitionService {
     candidates(query: CandidateQuery): ListResult<Candidate> {
         const states=[...new Set(query.reviewStates??[])].sort();
         const where=(query.jobId?'AND job_id=? ':'')+(states.length?`AND (CASE WHEN deleted_at IS NOT NULL THEN 'deleted' ELSE review_state END) IN (${states.map(()=>'?').join(',')})`:'');
-        return this.store.withImports(false, c => this.page(c, 'candidate', where, [...(query.jobId?[query.jobId]:[]),...states], query.page, { jobId: query.jobId,reviewStates:states }, candidateDto));
+        return this.store.withImports(false, c => this.page(c, 'candidate', where, [...(query.jobId?[query.jobId]:[]),...states], query.page, { jobId: query.jobId,reviewStates:states }, r => candidateDto(c, r)));
     }
     private pump(): void {
         if (this.stopped || this.store.currentEpoch !== this.epoch)
@@ -243,27 +301,25 @@ export class RecognitionService {
                 continue;
             }
             const abort = new AbortController();
-            this.active.set(r.id, abort);
-            void this.run(r.id, abort).catch(() => { }).finally(() => { this.active.delete(r.id); this.pump(); });
+            this.active.set(r.id, { controller: abort, generation: r.generation });
+            void this.run(r.id, abort, r.generation).catch(() => { }).finally(() => { this.active.delete(r.id); this.pump(); });
         }
         if (wait !== null)
             this.timer = setTimeout(() => this.pump(), Math.min(wait, 60000));
     }
-    private async run(id: string, abort: AbortController): Promise<void> {
+    private async run(id: string, abort: AbortController, generation: number): Promise<void> {
         let requestId = '';
-        let generation = 0;
         let timer: ReturnType<typeof setTimeout> | null = null;
         const metadata: TransportMetadata = { httpStatus: null, actualModel: null, usage: null };
         try {
             let r = this.row(id);
             this.version(r, r.version);
             const consent = JSON.parse(r.consent_json);
-            if (r.status !== 'queued' || r.needs_consent || consent.preparedHash !== r.prepared_hash || !consent.confirmed || consent.noticeVersion !== NOTICE_VERSION)
+            if (r.status !== 'queued' || r.generation !== generation || r.needs_consent || consent.preparedHash !== r.prepared_hash || !consent.confirmed || consent.noticeVersion !== NOTICE_VERSION)
                 throw new AppError('CONSENT_REQUIRED');
             this.available(r.provider);
             const image = this.images.readPrepared(r.image_asset_id, r.prepared_hash);
             requestId = randomUUID();
-            generation = r.generation;
             change(this.store, 'recognition.dispatch', null, { id }, c => {
                 c.db.prepare("UPDATE import_job SET status='processing',attempt=attempt+1,total_attempts=total_attempts+1,request_id=?,started_at=?,finished_at=NULL,next_attempt_at=NULL,error_code=NULL,version=version+1,updated_at=? WHERE id=? AND status='queued' AND generation=?").run(requestId, this.now(), this.now(), id, generation);
                 return null;
@@ -310,7 +366,7 @@ export class RecognitionService {
             const code = error instanceof AppError ? error.code : 'OUTPUT_SCHEMA_INVALID';
             change(this.store, 'recognition.fail', null, { id }, c => {
                 const r = this.row(id);
-                if (!['processing', 'queued'].includes(r.status) || r.generation !== (generation || r.generation) || (requestId && r.request_id !== requestId))
+                if (!['processing', 'queued'].includes(r.status) || r.generation !== generation || (requestId && r.request_id !== requestId))
                     return null;
                 const retry = ['NETWORK_ERROR', 'PROVIDER_TEMPORARY', 'PROVIDER_RATE_LIMIT', 'REQUEST_TIMEOUT'].includes(code) && r.attempt > 0 && r.attempt < 3;
                 const delay = Math.max((this.options.backoffMs ?? [2000, 4000])[r.attempt - 1] ?? 2000, metadata.retryAfterMs ?? 0);
@@ -330,66 +386,54 @@ export class RecognitionService {
         const categories = new Set((JSON.parse(job.categories_json) as {
             id: string;
         }[]).map(x => x.id));
-        const ids = normalized.candidates.map(() => randomUUID());
-        normalized.candidates.forEach((n, i) => {
+        const hasTotalWithPeers = normalized.candidates.length > 1 && normalized.candidates.some(n => n.current.amountBasis === 'paid_total');
+        const inserted = normalized.candidates.map(n => {
             const current = n.current;
             const warnings: ProposalWarning[] = [...n.warnings, ...output.warnings];
             const add = (code: string, message: string, field: string | null = null) => warnings.push({ code, message, field });
-            if (current.amountFen !== null && (current.amountFen <= 0 || current.amountFen > 999999999)) {
+            const amount = current.amountFen;
+            if (amount !== null && (amount <= 0 || amount > 999999999 || !evidenceCovers(current, 'amountFen', text => containsAmount(text, amount)))) {
                 current.amountFen = null;
                 add('AMOUNT_AMBIGUOUS', '金额需人工核实。', 'amountFen');
+            }
+            if (current.name !== null && !evidenceCovers(current, 'name')) {
+                current.name = null;
+                add('NAME_UNKNOWN', '名称缺少文本证据，请核实。', 'name');
             }
             if (current.categoryId !== null && !categories.has(current.categoryId)) {
                 current.categoryId = null;
                 add('CATEGORY_UNKNOWN', '分类不在当前字典中。', 'categoryId');
             }
-            if (current.occurredDate && !current.evidence.some(e => e.field === 'occurredDate' && e.text?.includes(current.occurredDate!.slice(0, 4)))) {
+            const date = current.occurredDate;
+            if (date && !evidenceCovers(current, 'occurredDate', text => containsDate(text, date))) {
                 current.occurredDate = null;
                 current.occurredTime = null;
                 current.timePrecision = 'unknown';
-                add('DATE_UNCERTAIN', '日期证据缺少年份，请补全。', 'occurredDate');
+                add('DATE_UNCERTAIN', '日期缺少对应的完整年月日证据，请核实。', 'occurredDate');
+            }
+            if (current.timePrecision === 'minute' && current.occurredTime && !hasTimeEvidence(current)) {
+                current.occurredTime = null;
+                current.timePrecision = 'date';
+                add('DATE_UNCERTAIN', '消费时间缺少对应的时分证据，请核实。', 'occurredTime');
             }
             if (current.transactionKind !== 'expense')
                 add('NON_EXPENSE', '疑似非支出，默认排除，须人工核实。', 'transactionKind');
             if (!current.amountBasis)
                 add('TOTAL_DETAIL_AMBIGUOUS', '实付口径未知，请对照原图。', 'amountBasis');
-            const mixed = normalized.candidates.some(o => o !== n && o.current.amountBasis !== current.amountBasis && [o.current.amountBasis, current.amountBasis].includes('paid_total') && (!current.groupKey || !o.current.groupKey || current.groupKey === o.current.groupKey));
-            if (mixed)
+            if (hasTotalWithPeers && !warnings.some(w => w.code === 'TOTAL_DETAIL_AMBIGUOUS' && w.field === 'amountBasis'))
                 add('TOTAL_DETAIL_AMBIGUOUS', '合计与明细可能重复，需人工选择实际支付项。', 'amountBasis');
-            const duplicateMatches: Candidate['duplicateMatches'] = [];
-            if (job.force_new) {
-                const old = c.db.prepare<JobRow>('SELECT * FROM import_job WHERE ledger_id=? AND prepared_hash=? AND id<>? ORDER BY created_at DESC LIMIT 1').get(c.ledgerId, job.prepared_hash, job.id);
-                if (old)
-                    duplicateMatches.push({ targetType: 'job', targetId: old.id, targetVersion: old.version, basis: 'exact_hash' });
-            }
-            if (current.amountFen !== null && current.occurredDate && (current.name || current.merchant)) {
-                const txs = c.db.prepare<{
-                    id: string;
-                    version: number;
-                    name: string;
-                    merchant: string | null;
-                }>('SELECT id,version,name,merchant FROM "transaction" WHERE ledger_id=? AND amount_fen=? AND occurred_date=?').all(c.ledgerId, current.amountFen, current.occurredDate);
-                for (const t of txs)
-                    if ((current.merchant && t.merchant === current.merchant) || (current.name && t.name === current.name))
-                        duplicateMatches.push({ targetType: 'transaction', targetId: t.id, targetVersion: t.version, basis: current.merchant && t.merchant === current.merchant ? 'amount_date_merchant' : 'amount_date_name' });
-                const rows = c.db.prepare<CandidateRow>("SELECT * FROM candidate WHERE ledger_id=? AND review_state='pending_review'").all(c.ledgerId).filter(row=>!row.deleted_at);
-                for (const row of rows) {
-                    const other = candidateDto(row);
-                    const p = other.current;
-                    if (p.amountFen === current.amountFen && p.occurredDate === current.occurredDate && ((current.merchant && p.merchant === current.merchant) || (current.name && p.name === current.name))) {
-                        duplicateMatches.push({ targetType: 'candidate', targetId: row.id, targetVersion: row.version + 1, basis: 'amount_date_name' });
-                        const previous = [...other.duplicateMatches, { targetType: 'candidate', targetId: ids[i]!, targetVersion: 1, basis: 'amount_date_name' }];
-                        c.db.prepare('UPDATE candidate SET duplicates_json=?,blocking=1,version=version+1,updated_at=? WHERE id=?').run(JSON.stringify(previous), this.now(), row.id);
-                    }
-                }
-            }
             const missing = (['amountFen', 'occurredDate', 'name', 'categoryId'] as const).filter(f => current[f] === null);
-            const blocking = n.blocking || warnings.length > 0 || missing.length > 0 || duplicateMatches.length > 0;
-            c.db.prepare('INSERT INTO candidate(id,ledger_id,job_id,image_asset_id,prepared_hash,ordinal,proposal_json,current_json,evidence_json,missing_json,warnings_json,duplicates_json,blocking,excluded_by_default,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)')
-                .run(ids[i], c.ledgerId, job.id, job.image_asset_id, job.prepared_hash, n.ordinal, JSON.stringify(n.proposal), JSON.stringify(current), JSON.stringify(n.proposal.evidence), JSON.stringify(missing), JSON.stringify(warnings), JSON.stringify(duplicateMatches), blocking ? 1 : 0, current.transactionKind === 'expense' ? 0 : 1, this.now(), this.now());
+            const blocking = n.blocking || warnings.length > 0 || missing.length > 0;
+            const row = c.db.prepare<CandidateRow>('INSERT INTO candidate(id,ledger_id,job_id,image_asset_id,prepared_hash,ordinal,proposal_json,current_json,evidence_json,missing_json,warnings_json,duplicates_json,blocking,excluded_by_default,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING *')
+                .get(randomUUID(), c.ledgerId, job.id, job.image_asset_id, job.prepared_hash, n.ordinal, JSON.stringify(n.proposal), JSON.stringify(current), JSON.stringify(n.proposal.evidence), JSON.stringify(missing), JSON.stringify(warnings), '[]', blocking ? 1 : 0, current.transactionKind === 'expense' ? 0 : 1, this.now(), this.now())!;
+            return { row, current };
         });
+        for (const { row, current } of inserted) {
+            const { matches } = findDuplicateMatches(c, row, current);
+            if (matches.length) c.db.prepare('UPDATE candidate SET duplicates_json=?,blocking=1 WHERE id=?').run(JSON.stringify(matches), row.id);
+        }
     }
     shutdown(): void { this.stopped = true; if (this.timer)
-        clearTimeout(this.timer); for (const controller of this.active.values())
+        clearTimeout(this.timer); for (const { controller } of this.active.values())
         controller.abort(); }
 }

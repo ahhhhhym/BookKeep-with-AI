@@ -4,11 +4,12 @@ import type { CandidateLifecycleInput, CandidateLifecycleResult } from '../../sh
 import { randomBytes, randomUUID } from 'node:crypto';
 import { AppError } from '../../shared/errors';
 import type { Candidate, CandidateQuery } from '../../shared/imports';
-import type { Proposal } from '../../shared/candidate';
+import { AMOUNT_BASES, TIME_PRECISIONS, TRANSACTION_KINDS, type Proposal } from '../../shared/candidate';
+import { EDITABLE_FIELDS } from '../../shared/review-specs';
 import type { ApprovalInput, ApprovalItem, ApprovalPreview, ApprovalResult, ReviewCandidate, ReviewUpdate } from '../../shared/review';
 import type { TransactionInput } from '../../shared/entities';
 import { checkRequiredText } from '../../shared/text';
-import { isPossibleDuplicate } from '../../shared/duplicate';
+import { findDuplicateMatches } from './duplicate-matching';
 import { isTransactionDate, isPrecisionConsistent } from '../../shared/date';
 import type { LedgerStore } from './ledger-store';
 import type { ImageService } from './image-service';
@@ -39,39 +40,31 @@ export class ReviewService {
     const r=c.db.prepare<Row>('SELECT * FROM candidate WHERE id=? AND ledger_id=?').get(id,c.ledgerId);
     if(!r)throw new AppError('NOT_FOUND'); return r;
   }
-  private group(c:ImportContext,r:Row,p:Proposal) {
-    return c.db.prepare<Row>('SELECT * FROM candidate WHERE job_id=? AND id<>? AND deleted_at IS NULL ORDER BY id').all(r.job_id,r.id)
-      .filter(o=>{const q=JSON.parse(o.current_json) as Proposal; return !p.groupKey || !q.groupKey || q.groupKey===p.groupKey;});
+  private group(c:ImportContext,r:Row) {
+    return c.db.prepare<Row>('SELECT * FROM candidate WHERE job_id=? AND id<>? AND deleted_at IS NULL ORDER BY id').all(r.job_id,r.id);
   }
-  private duplicates(c:ImportContext,r:Row,p:Proposal):Candidate['duplicateMatches'] {
-    const matches:Candidate['duplicateMatches']=[];
-    for(const j of c.db.prepare<{id:string;version:number;status:string}>(`SELECT j.id,j.version,j.status FROM import_job j JOIN image_asset a ON a.id=j.image_asset_id
-      WHERE j.ledger_id=? AND j.id<>? AND (j.prepared_hash=? OR a.original_hash=(SELECT original_hash FROM image_asset WHERE id=?)) ORDER BY j.id`).all(c.ledgerId,r.job_id,r.prepared_hash,r.image_asset_id))
-      matches.push({targetType:'job',targetId:j.id,targetVersion:j.version,basis:'exact_hash'});
-    const same=(q:{amountFen:number|null;occurredDate:string|null;name:string|null;merchant:string|null})=>isPossibleDuplicate(p,q);
-    for(const t of c.db.prepare<{id:string;version:number;amount_fen:number;occurred_date:string;name:string;merchant:string|null;source_candidate_id:string|null}>('SELECT id,version,amount_fen,occurred_date,name,merchant,source_candidate_id FROM "transaction" WHERE ledger_id=? ORDER BY id').all(c.ledgerId)) {
-      if(t.source_candidate_id===r.id)continue;
-      if(same({amountFen:t.amount_fen,occurredDate:t.occurred_date,name:t.name,merchant:t.merchant})) matches.push({targetType:'transaction',targetId:t.id,targetVersion:t.version,basis:'amount_date_name_or_merchant'});
-    }
-    for(const o of c.db.prepare<Row>("SELECT * FROM candidate WHERE ledger_id=? AND id<>? AND review_state='pending_review' AND deleted_at IS NULL ORDER BY id").all(c.ledgerId,r.id))
-      if(same(JSON.parse(o.current_json) as Proposal))matches.push({targetType:'candidate',targetId:o.id,targetVersion:o.version,basis:'amount_date_name_or_merchant'});
-    return matches;
+  private contextDigest(p:Proposal,group:Row[]) {
+    return hashPayload({p,group:group.map(g=>({id:g.id,state:g.review_state,deletedAt:g.deleted_at,p:JSON.parse(g.current_json)}))});
+  }
+  private duplicates(c:ImportContext,r:Row,p:Proposal) {
+    return findDuplicateMatches(c,r,p);
   }
   private view(c:ImportContext,r:Row):ReviewCandidate {
     const p=JSON.parse(r.current_json) as Proposal, proposal=JSON.parse(r.proposal_json) as Proposal;
     const warnings=JSON.parse(r.warnings_json) as Candidate['warnings'];
     const resolution=JSON.parse(r.resolution_json) as Resolution;
-    const group=this.group(c,r,p);
+    const group=this.group(c,r);
     const category=c.db.prepare('SELECT id,name,enabled,version FROM category WHERE id=? AND ledger_id=?').get(p.categoryId,c.ledgerId)??null;
-    const contextDigest=hashPayload({p,group:group.map(g=>({id:g.id,version:g.version,state:g.review_state,p:JSON.parse(g.current_json)}))});
-    const duplicates=this.duplicates(c,r,p), duplicateDigest=hashPayload(duplicates);
+    const contextDigest=this.contextDigest(p,group);
+    const {matches:duplicates,fingerprint}=this.duplicates(c,r,p);
+    const duplicateDigest=hashPayload(fingerprint);
     const missing=(['amountFen','occurredDate','name','categoryId'] as const).filter(f=>p[f]===null || (typeof p[f]==='string' && !String(p[f]).trim()));
     const fieldErrors=reviewFieldErrors(p,c.db.prepare<{id:string;enabled:number}>('SELECT id,enabled FROM category WHERE ledger_id=?').all(c.ledgerId).map(c=>({...c,enabled:c.enabled===1})));
     const reasons:string[]=[];
     if(missing.length)reasons.push('REVIEW_INCOMPLETE');
     try { validateTransactionInput(c.db,c.ledgerId,this.transactionInput(p)); } catch(e) {reasons.push(e instanceof AppError ? e.code : 'FIELD_INVALID');}
     if(p.transactionKind!=='expense')reasons.push('NON_EXPENSE');
-    if(!p.amountBasis)reasons.push('TOTAL_DETAIL_AMBIGUOUS');
+    if(p.amountBasis!=='paid_total' && p.amountBasis!=='line_payment')reasons.push('TOTAL_DETAIL_AMBIGUOUS');
     // No total + detail double posting, even if model omitted an ambiguity warning.
     const totals=group.filter(g=>(JSON.parse(g.current_json) as Proposal).amountBasis==='paid_total' && g.review_state!=='rejected');
     if(p.amountBasis==='paid_total' && group.some(g=>g.review_state!=='rejected'))reasons.push('TOTAL_DETAIL_AMBIGUOUS');
@@ -91,8 +84,8 @@ export class ReviewService {
     return {id:r.id,version:r.version,jobId:r.job_id,imageAssetId:r.image_asset_id,preparedHash:r.prepared_hash,ordinal:r.ordinal,proposal,current:p,missingFields:missing,warnings,duplicateDetails,
       duplicateMatches:duplicates,reviewState:candidateReviewState(r.review_state,r.deleted_at),deletedAt:r.deleted_at??null,postedTransactionId:r.posted_transaction_id,excludedByDefault:p.transactionKind!=='expense',createdAt:r.created_at,
       fieldErrors,blocking:blockingReasons.length>0,blockingReasons,resolvedWarnings,duplicateResolution,
-      highRisk:proposal.transactionKind!=='expense' || proposal.amountFen===null || proposal.occurredDate===null || proposal.name===null || warnings.some(w=>highCodes.has(w.code)),
-      reviewDigest:hashPayload({id:r.id,version:r.version,p,category,blockingReasons,duplicates,resolution,contextDigest})};
+      highRisk:duplicates.some(m=>m.basis==='exact_hash') || proposal.transactionKind!=='expense' || proposal.amountFen===null || proposal.occurredDate===null || proposal.name===null || warnings.some(w=>highCodes.has(w.code)),
+      reviewDigest:hashPayload({id:r.id,version:r.version,p,category,blockingReasons,duplicateDigest,resolution,contextDigest})};
   }
   get(id:string):ReviewCandidate {return this.store.withImports(false,c=>this.view(c,this.row(c,id)));}
   list(query:CandidateQuery,recognition:RecognitionService) {
@@ -135,23 +128,32 @@ export class ReviewService {
       if(input.action==='reopen'){if(r.review_state!=='rejected')throw new AppError('STATE_CONFLICT');}
       else if(r.review_state!=='pending_review'||r.deleted_at)throw new AppError('STATE_CONFLICT');
       if(input.action==='edit') {
-        Object.assign(p,input.patch);
+        for(const field of EDITABLE_FIELDS)if(Object.hasOwn(input.patch,field)){
+          Object.assign(p,{[field]:input.patch[field]});
+        }
         // Drafts can retain unknown fields but cannot save malformed known values.
         if(p.amountFen!==null && (!Number.isInteger(p.amountFen)||p.amountFen<1||p.amountFen>999999999))throw new AppError('AMOUNT_INVALID');
         if(p.occurredDate!==null && !isTransactionDate(p.occurredDate))throw new AppError('DATE_INVALID');
+        if(typeof p.timePrecision!=='string' || !(TIME_PRECISIONS as readonly string[]).includes(p.timePrecision))throw new AppError('DATE_INVALID');
+        if(p.transactionKind!==null && (typeof p.transactionKind!=='string' || !(TRANSACTION_KINDS as readonly string[]).includes(p.transactionKind)))throw new AppError('FIELD_INVALID');
+        if(p.amountBasis!==null && (typeof p.amountBasis!=='string' || !(AMOUNT_BASES as readonly string[]).includes(p.amountBasis)))throw new AppError('FIELD_INVALID');
+        if(p.groupKey!==null && (typeof p.groupKey!=='string' || !/^[\x21-\x7e]{1,64}$/.test(p.groupKey)))throw new AppError('FIELD_INVALID');
         if(p.timePrecision==='unknown' ? p.occurredDate!==null||p.occurredTime!==null : !p.occurredDate||!isPrecisionConsistent(p.timePrecision,p.occurredTime))throw new AppError('DATE_INVALID');
         for(const field of ['name','merchant'] as const)if(p[field]!==null){const t=checkRequiredText(p[field],100);if(!t.ok)throw new AppError('FIELD_INVALID');p[field]=t.value;}
+        if(p.categoryId!==null && typeof p.categoryId!=='string')throw new AppError('FIELD_INVALID');
         if(p.categoryId!==null && !c.db.prepare('SELECT id FROM category WHERE id=? AND ledger_id=? AND enabled=1').get(p.categoryId,c.ledgerId))throw new AppError('CATEGORY_DISABLED');
         resolution.warnings={};resolution.duplicate=undefined;
       } else if(input.action==='resolve_duplicate'||input.action==='resolve_warning') {
         const view=this.view(c,r);if(input.reviewDigest!==view.reviewDigest)throw new AppError('REVIEW_STALE');
-        if(input.action==='resolve_duplicate')resolution.duplicate={decision:input.duplicateResolution,digest:hashPayload(view.duplicateMatches)};
-        else {
+        if(input.action==='resolve_duplicate'){
+          if(input.duplicateResolution!=='distinct' && input.duplicateResolution!=='duplicate')throw new AppError('FIELD_INVALID');
+          resolution.duplicate={decision:input.duplicateResolution,digest:hashPayload(this.duplicates(c,r,p).fingerprint)};
+        } else {
           if(!view.warnings.some(w=>w.code===input.warningCode && w.field===input.field))throw new AppError('FIELD_INVALID');
           validateTransactionInput(c.db,c.ledgerId,this.transactionInput(p));
           if(p.transactionKind!=='expense')throw new AppError('NON_EXPENSE');
-          if(!p.amountBasis || view.blockingReasons.includes('TOTAL_DETAIL_AMBIGUOUS'))throw new AppError('REVIEW_INCOMPLETE');
-          resolution.warnings={...resolution.warnings,[warningKey(input.warningCode,input.field)]:hashPayload({p,group:this.group(c,r,p).map(g=>({id:g.id,version:g.version,state:g.review_state,p:JSON.parse(g.current_json)}))})};
+          if((p.amountBasis!=='paid_total' && p.amountBasis!=='line_payment') || view.blockingReasons.includes('TOTAL_DETAIL_AMBIGUOUS'))throw new AppError('REVIEW_INCOMPLETE');
+          resolution.warnings={...resolution.warnings,[warningKey(input.warningCode,input.field)]:this.contextDigest(p,this.group(c,r))};
         }
       } else {resolution.warnings={};resolution.duplicate=undefined;}
       c.db.prepare("UPDATE candidate SET current_json=?,resolution_json=?,review_state='pending_review',version=version+1,updated_at=? WHERE id=? AND version=?")
