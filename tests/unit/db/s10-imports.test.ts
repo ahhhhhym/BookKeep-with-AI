@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { randomUUID } from 'node:crypto';
 import { existsSync, readdirSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
@@ -15,6 +15,7 @@ import type { CandidateOutput, Proposal } from '../../../src/shared/candidate';
 import { CHANNEL_SPECS } from '../../../src/shared/ipc';
 import { validateIpcRequest } from '../../../src/main/ipc/validate-request';
 import { MIGRATIONS } from '../../../src/main/db/migrations';
+import * as safeFile from '../../../src/main/storage/safe-file';
 
 let layout:ReturnType<typeof createTestLayout>,store:LedgerStore,images:ImageService,secrets:SecretStore,queue:RecognitionService|null;
 let imageSequence=0;
@@ -32,6 +33,22 @@ async function until(fn:()=>boolean,timeout=5000):Promise<void>{const end=Date.n
 async function complete(a:Asset,p:Proposal[]):Promise<Job>{const q=makeQueue({execute:async()=>output(...p)});const j=q.start(startInput(a),randomUUID()).jobs[0]!;await until(()=>job(j.id).status==='completed');return job(j.id);}
 
 describe('S10 content validation, restricted storage and preprocessing',()=>{
+  it('rejects UNC and device paths before accessing the selected files', async () => {
+    const files = ['\\\\server\\share\\a.png', '//server/share/a.png', '\\\\?\\C:\\a.png', '//./PhysicalDrive0'];
+    const regularPath = safeFile.regularPath;
+    const check = vi.spyOn(safeFile, 'regularPath').mockImplementation((file, ...args) => {
+      if (files.includes(file)) throw new Error('Selected path reached filesystem validation');
+      return regularPath(file, ...args);
+    });
+    try {
+      const { tokens } = images.select(files, 'drop');
+      const { results } = await images.import({ selectionTokens: tokens, retention: 'keep_original' }, randomUUID());
+      expect(results.map(result => result.errorCode)).toEqual(files.map(() => 'IMAGE_FORMAT'));
+      expect(check.mock.calls.some(([file]) => files.includes(file))).toBe(false);
+    } finally {
+      check.mockRestore();
+    }
+  });
   it.each(['png','jpeg','webp'] as const)('decodes actual %s content regardless of extension and strips metadata',async format=>{const a=await imported(undefined,format);const b=await images.prepare({imageAssetId:a.id,expectedVersion:1,crop:null,masks:[],retainOriginal:true},randomUUID());expect(b.preparedHash).toHaveLength(64);const bytes=images.readPrepared(b.id,b.preparedHash!);const meta=await sharp(bytes).metadata();expect(meta.format).toBe('png');expect(meta.exif).toBeUndefined();expect(meta.icc).toBeUndefined();expect(b.originalHash).toBe(a.originalHash);});
   it('rejects content spoof, corrupt image, byte and dimension limits before image persistence',async()=>{
     await expect(inspectImage(Buffer.from('<svg onload="steal()"/>'))).rejects.toMatchObject({code:'IMAGE_FORMAT'});

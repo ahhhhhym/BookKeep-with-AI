@@ -18,6 +18,13 @@ it('dataset version rejects holes in sampleIds and nested synonyms', () => {
   expect(validDatasetCommand({ ...command, sampleIds: [sampleId, , randomUUID()] })).toBe(false);
   expect(validDatasetCommand({ ...command, synonyms: { 午餐: [, '午饭'] } })).toBe(false);
 });
+it.each(['constructor', 'prototype', '__proto__'])('rejects a version with own synonym key %s', key => {
+  const synonyms = { coffee: ['咖啡'] };
+  const command = { op: 'version', tag: 'test', sampleIds: [randomUUID()], seed: 13, synonyms, synonymVersion: 'v1' };
+  expect(validDatasetCommand(command)).toBe(true);
+  Object.defineProperty(synonyms, key, { value: ['别名'], enumerable: true });
+  expect(validDatasetCommand(command)).toBe(false);
+});
 it('ordinary item named constructor is scored without reading object prototype as synonyms',async()=>{const h=setup(),s=h.sample([label(0,{name:'constructor'})]),v=h.version([s.id]);h.responses.set(s.id,[proposal({name:'constructor'})]);const {runId}=h.command(runCmd(v));await waitRun(h.service,runId as string);const report=h.command({op:'align',runId:runId as string,alignment:[{sampleId:s.id,predictionOrdinal:0,labelId:'label-0',reason:'source row'}],reviewer:'human',blindConfirmed:true,duplicatePredictions:[]}).report as {metrics:{key:string;scene:string;value:number|null}[]};expect(report.metrics.find(m=>m.key==='item_acceptable'&&m.scene==='all')?.value).toBe(1);});
 it('same-person second review cannot silently change the once-reviewed labels',()=>{const h=setup(),im=h.addImage(),id=h.register(im,h.grant(im));const saved=[label()];h.command({op:'label',id,expectedVersion:1,labels:saved,annotator:'same',reviewer:null,reviewMode:null,reason:'first',correctionOfLockedTest:false});expect(()=>h.command({op:'label',id,expectedVersion:2,labels:[label(0,{amountFen:1234})],annotator:'same',reviewer:'same',reviewMode:'same_person',reason:'review',correctionOfLockedTest:false})).toThrow('DATASET_INVALID');});
 it('same-store same-amount second real transaction stays separate, detector yields an honest hard-negative FP',async()=>{

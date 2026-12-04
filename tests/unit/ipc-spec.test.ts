@@ -564,7 +564,7 @@ describe('密钥与探针 IPC', () => {
     type ProbeHandler = (request: ValidatedRequest<ProbeInput>) => unknown;
     const handlers = new Map<string, ProbeHandler>();
     const router = { handle: (spec: { channel: string }, handler: ProbeHandler) => handlers.set(spec.channel, handler) };
-    const clock = vi.spyOn(Date, 'now').mockReturnValue(1_000);
+    const clock = vi.spyOn(performance, 'now').mockReturnValue(1_000);
     try {
       registerIpcHandlers(router as unknown as IpcRouter, { probe } as unknown as HandlerDependencies);
       const payload = { fixtureId: 's09-receipt-v1', uploadConsent: true, possibleChargeAccepted: true };

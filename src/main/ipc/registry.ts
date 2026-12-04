@@ -77,18 +77,27 @@ export function createIpcRouter(context: RouterContext): IpcRouter {
   return {
     handle<TPayload, TResult>(spec: ChannelSpec<TPayload>, handler: IpcHandler<TPayload, TResult>): void {
       ipcMain.handle(spec.channel, async (event, raw): Promise<unknown> => {
-        const envelopeBase = (): EnvelopeBase => ({
+        const emptyEnvelopeBase = (): EnvelopeBase => ({
           requestId: requestIdOf(raw),
           contractVersion: CONTRACT_VERSION,
-          dataEpoch: context.getDataEpoch(),
-          dataRevision: context.getDataRevision(),
+          dataEpoch: null,
+          dataRevision: 0,
         });
+        let envelopeBase = emptyEnvelopeBase;
         try {
           const decision = evaluateSender(senderFacts(event, context));
           if (!decision.ok) {
             context.onRejectedSender?.(decision.reason);
-            throw new AppError('PERMISSION_DENIED', { details: { reason: decision.reason } });
+            return buildErrorEnvelope(
+              emptyEnvelopeBase(),
+              new AppError('PERMISSION_DENIED', { details: { reason: decision.reason } }).toPayload(),
+            );
           }
+          envelopeBase = () => ({
+            ...emptyEnvelopeBase(),
+            dataEpoch: context.getDataEpoch(),
+            dataRevision: context.getDataRevision(),
+          });
           const request = validateIpcRequest(spec, raw, { expectedEpoch: context.getDataEpoch() });
           const data = await handler(request);
           return buildOkEnvelope(envelopeBase(), data);

@@ -29,10 +29,17 @@ export type StorageResolution =
   | { readonly ok: true; readonly layout: StorageLayout }
   | { readonly ok: false; readonly code: 'STORAGE_UNAVAILABLE'; readonly reason: string };
 
+export function isUncOrDevicePath(target: string): boolean {
+  return /^[\\/]{2}/.test(target);
+}
+
 export function resolveStorageLayout(env: NodeJS.ProcessEnv = process.env): StorageResolution {
   const localAppData = env.LOCALAPPDATA?.trim();
   if (!localAppData) {
     return { ok: false, code: 'STORAGE_UNAVAILABLE', reason: 'LOCALAPPDATA_UNSET' };
+  }
+  if (isUncOrDevicePath(localAppData)) {
+    return { ok: false, code: 'STORAGE_UNAVAILABLE', reason: 'LOCALAPPDATA_UNC_OR_DEVICE' };
   }
   if (!path.isAbsolute(localAppData)) {
     return { ok: false, code: 'STORAGE_UNAVAILABLE', reason: 'LOCALAPPDATA_NOT_ABSOLUTE' };
@@ -57,8 +64,7 @@ export function resolveStorageLayout(env: NodeJS.ProcessEnv = process.env): Stor
 
 /** 程序目录只放应用与许可；不得在此写入数据库、日志或备份。 */
 export function isInsideDirectory(target: string, directory: string): boolean {
-  const normalizedTarget = path.resolve(target);
-  const normalizedDirectory = path.resolve(directory);
-  if (normalizedTarget === normalizedDirectory) return true;
-  return normalizedTarget.startsWith(normalizedDirectory + path.sep);
+  // Windows 的 path.relative 自带大小写无关比较。
+  const relative = path.relative(directory, target);
+  return relative !== '..' && !relative.startsWith('..' + path.sep) && !path.isAbsolute(relative);
 }

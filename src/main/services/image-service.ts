@@ -2,6 +2,7 @@ import sharp from 'sharp';
 import { createHash, randomUUID } from 'node:crypto';
 import { closeSync, existsSync, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, readSync, readFileSync, readdirSync, realpathSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
+import { isUncOrDevicePath } from '../paths';
 import { readBoundedFile, regularPath } from '../storage/safe-file';
 import { AppError, type ErrorCode } from '../../shared/errors';
 import { IMAGE_LIMIT, type Asset, type ImportInput, type ImportResult, type PrepareInput, type Rect, type Resource, type ResourceInput } from '../../shared/imports';
@@ -166,7 +167,10 @@ export class ImageService {
             }
     }
     private readSelection(file: string): Buffer {
-        if (!path.isAbsolute(file) || (regularPath(file,path.parse(file).root), lstatSync(file).isSymbolicLink()))
+        if (isUncOrDevicePath(file) || !path.isAbsolute(file))
+            throw new AppError('IMAGE_FORMAT');
+        regularPath(file, path.parse(file).root);
+        if (lstatSync(file).isSymbolicLink())
             throw new AppError('IMAGE_FORMAT');
         const fd = openSync(file, 'r');
         try {

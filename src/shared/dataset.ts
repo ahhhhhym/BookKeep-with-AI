@@ -426,7 +426,13 @@ export function validDatasetCommand(v: unknown): v is DatasetCommand {
         case 'consent': return ['dataset', 'recognition'].includes(String(v.purpose)) && ['grant', 'withdraw'].includes(String(v.decision)) && (v.supersedesId === null || id(v.supersedesId)) && v.noticeVersion === DATASET_NOTICE && (v.rights === null || validRights(v.rights)) && (v.runManifestHash === null || hash(v.runManifestHash));
         case 'register': return ['real', 'synthetic'].includes(String(v.kind)) && (v.predictionJobId === null || id(v.predictionJobId)) && text(v.primaryScene) && list(v.secondaryScenes, x => text(x), 20) && list(v.relations, x => text(x, 64), 100);
         case 'label': return isDenseArray(v.labels) && v.labels.length <= 100 && (v.reviewer === null || text(v.reviewer)) && [null, 'same_person', 'different_person'].includes(v.reviewMode as null) && typeof v.correctionOfLockedTest === 'boolean';
-        case 'version': return isPlainRecord(v.synonyms) && Object.keys(v.synonyms).length <= 500 && Object.entries(v.synonyms).every(([k, a]) => text(k) && list(a, x => text(x), 30));
+        case 'version': {
+            const { synonyms } = v;
+            return isPlainRecord(synonyms)
+                && !['__proto__', 'constructor', 'prototype'].some(key => Object.hasOwn(synonyms, key))
+                && Object.keys(synonyms).length <= 500
+                && Object.entries(synonyms).every(([k, a]) => text(k) && list(a, x => text(x), 30));
+        }
         case 'export': return typeof v.includeImages === 'boolean' && ['evaluation', 'future_training'].includes(String(v.purpose)) && v.confirmed === true;
         case 'evaluate': return ['framework', 'quality'].includes(String(v.scope)) && ['mock', 'deepseek'].includes(String(v.provider)) && ['train', 'dev', 'test'].includes(String(v.split)) && ['development', 'final'].includes(String(v.intent)) && typeof v.possibleChargeAccepted === 'boolean' && (v.fixture === null || v.fixture === 's13-hand-calculated.v1');
         case 'align': return list(v.alignment, a => exact(a, ['sampleId', 'predictionOrdinal', 'labelId', 'reason']) && id(a.sampleId) && Number.isSafeInteger(a.predictionOrdinal) && Number(a.predictionOrdinal) >= 0 && text(a.labelId, 64) && text(a.reason, 500), 100000) && text(v.reviewer) && v.blindConfirmed === true && list(v.duplicatePredictions, x => text(x, 128), 100000);
