@@ -8,7 +8,7 @@ import { readAppearance, applyAppearance } from '../appearance';
 import { CANDIDATE_SCHEMA_VERSION, PROMPT_VERSION } from '../../shared/constants';
 import { AppError } from '../../shared/errors';
 import type { MockRecognitionView } from '../../shared/dto';
-import { CHANNEL_SPECS, SECRET_SUBMIT_RATE_LIMIT } from '../../shared/ipc';
+import { CHANNEL_SPECS, PROBE_RATE_LIMIT, SECRET_SUBMIT_RATE_LIMIT } from '../../shared/ipc';
 import { SYSTEM_CATEGORIES } from '../../shared/categories';
 import type { IpcRouter } from './registry';
 import { createRateLimiter } from './rate-limit';
@@ -125,7 +125,17 @@ export function registerIpcHandlers(router: IpcRouter, deps: HandlerDependencies
   router.handle(CHANNEL_SPECS.providerCapabilities, (request) =>
     ({ ...getProvider(request.payload.providerId).capabilities(), ...(request.payload.providerId === 'deepseek' && deps.probe.verified ? { structuredOutputStatus: 'verified' as const, probeEvidenceId: deps.probe.verifiedEvidenceId } : {}) }),
   );
-  router.handle(CHANNEL_SPECS.providerProbe, (request) => deps.probe.run(request.mutationId!));
+  const probeLimiter = createRateLimiter(PROBE_RATE_LIMIT.limit, PROBE_RATE_LIMIT.windowMs);
+  router.handle(CHANNEL_SPECS.providerProbe, (request) => {
+    const mutationId = request.mutationId!;
+    if (!deps.probe.hasReceipt(mutationId)) {
+      const decision = probeLimiter.tryConsume();
+      if (!decision.ok) {
+        throw new AppError('PROVIDER_RATE_LIMIT', { retryAfterMs: decision.retryAfterMs });
+      }
+    }
+    return deps.probe.run(mutationId);
+  });
 
   router.handle(CHANNEL_SPECS.ledgerEnsureDefault, () => deps.store.ensureDefault());
 

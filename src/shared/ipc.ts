@@ -291,8 +291,8 @@ function validateSecretPayload(payload: Record<string, unknown>): Issue[] {
     if (secret.length < SECRET_MIN_LENGTH || secret.length > SECRET_MAX_LENGTH) {
       issues.push({ path: 'payload.secret', code: 'SECRET_LENGTH' });
     }
-    // 密钥为不透明输入：不做 trim/NFC 改写，含控制字符直接拒绝。
-    if (secret.trim() !== secret || /[\u0000-\u0020\u007f]/.test(secret)) {
+    // 密钥为不透明输入，只接受可见 ASCII。
+    if (secret.trim() !== secret || /[^\x21-\x7e]/.test(secret)) {
       issues.push({ path: 'payload.secret', code: 'CONTROL_CHARACTER' });
     }
   }
@@ -804,6 +804,7 @@ export function isKnownChannel(value: unknown): value is IpcChannel {
 
 /** settings.saveSecret 专用限流：每窗口每分钟 ≤5 次提交（CONTRACTS §1 S 权限）。 */
 export const SECRET_SUBMIT_RATE_LIMIT = { limit: 5, windowMs: 60_000 } as const;
+export const PROBE_RATE_LIMIT = { limit: 6, windowMs: 60_000 } as const;
 
 export function isSaveSecretPayload(value: unknown): value is Record<string, unknown> {
   return isPlainRecord(value);

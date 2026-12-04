@@ -32,11 +32,20 @@ export async function requestImageJson(options: {
   if (options.signal?.aborted) abort.abort();
   const diagnostics = { stage: 'request', finishReason: null as string | null, issues: [] as { path: string; code: string }[] };
   options.metadata.diagnostics = diagnostics;
-  const timer = setTimeout(() => abort.abort(), options.timeoutMs ?? 90000);
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    abort.abort();
+  }, options.timeoutMs ?? 90000);
   try {
-    if(abort.signal.aborted)throw new AppError('CANCELLED');
-    options.onRequestSent?.();
-    options.metadata.requestSent=true;
+    if (abort.signal.aborted) throw new AppError('CANCELLED');
+    options.metadata.requestSent = true;
+    try {
+      options.onRequestSent?.();
+    } catch (error) {
+      options.metadata.requestSent = false;
+      throw error;
+    }
     const response = await (options.fetcher ?? fetch)(ENDPOINT, {
       method: 'POST', redirect: 'error', signal: abort.signal,
       headers: { Authorization: `Bearer ${options.key}`, 'Content-Type': 'application/json' },
@@ -83,16 +92,22 @@ export async function requestImageJson(options: {
     } catch (error) {
       if (error instanceof CandidateSchemaError) {
         const safeWords = new Set('root schemaVersion candidates warnings amountFen occurredDate occurredTime timePrecision name merchant categoryId transactionKind amountBasis groupKey lineItems evidence missingFields confidence field text region source x y width height evidenceIndexes code message'.split(' '));
+        const arrayFields = new Set(['candidates', 'lineItems', 'evidence', 'missingFields', 'warnings', 'evidenceIndexes']);
         diagnostics.issues = error.issues.slice(0, 20).map((issue) => {
           const at = issue.lastIndexOf(':'); const p = issue.slice(0, at); const code = issue.slice(at + 1);
-          const words = p.replace(/\[\d+\]/g, '').split('.');
-          return { path: words.every((word) => safeWords.has(word)) ? p.slice(0, 180) : 'root', code: /^[A-Z_0-9]{1,50}$/.test(code) ? code : 'SCHEMA_INVALID' };
+          const safePath = p.length <= 180 && p.split('.').every((segment) => {
+            const match = /^([a-zA-Z]+)(\[\d{1,3}\])?$/.exec(segment);
+            return match !== null && safeWords.has(match[1]) && (!match[2] || arrayFields.has(match[1]));
+          });
+          return { path: safePath ? p : 'root', code: /^[A-Z_0-9]{1,50}$/.test(code) ? code : 'SCHEMA_INVALID' };
         });
       }
       throw new AppError('OUTPUT_SCHEMA_INVALID');
     }
   } catch (error) {
     if (error instanceof AppError) throw error;
-    throw new AppError(abort.signal.aborted ? 'REQUEST_TIMEOUT' : 'NETWORK_ERROR');
+    if (timedOut) throw new AppError('REQUEST_TIMEOUT');
+    if (abort.signal.aborted || options.signal?.aborted) throw new AppError('CANCELLED');
+    throw new AppError('NETWORK_ERROR');
   } finally { clearTimeout(timer); options.signal?.removeEventListener('abort', cancel); }
 }
