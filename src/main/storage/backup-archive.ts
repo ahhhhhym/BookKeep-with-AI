@@ -8,12 +8,10 @@
  * 档案绝不包含密钥、DSH 配置、日志或临时文件；恢复必须先完整校验，再切换 active 指针。
  */
 
-import { createHash } from 'node:crypto';
 import {
   copyFileSync,
   existsSync,
   mkdirSync,
-  readFileSync,
   renameSync,
   statSync,
   unlinkSync,
@@ -27,10 +25,12 @@ import { collectIntegrityViolations, openSqlite, type SqliteDb } from '../db/sql
 import { generationDatabasePath, type StoragePaths } from './layout';
 import { CONTENT_VERSION, CONTENT_LIMIT, databaseDigest, embedAttachments, verifyAttachments, extractAttachments } from './backup-content';
 import { regularPath } from './safe-file';
-import {verifyBackupSuccess,backupPayloadSize,type BackupSuccess,PREPARED_VERSION,readVerifiedCompletion} from './backup-success';
+import { backupPayloadSizeFile, inspectBackupWitnessFile, sha256FileRange, type BackupSuccess } from './backup-success';
+export { sha256FileRange } from './backup-success';
 
 export const BACKUP_MANIFEST_VERSION = 'bk-backup.v1';
 export const BACKUP_MANIFEST_TABLE = 'backup_manifest';
+export const SMALL_BACKUP_BYTES = 8 * 1024 * 1024;
 export const MAX_BACKUP_BYTES = CONTENT_LIMIT + 256 * 1024 * 1024;
 
 export interface BackupManifestFile {
@@ -80,7 +80,7 @@ export interface CreatedArchive {
 }
 
 export function sha256File(filePath: string): string {
-  return createHash('sha256').update(readFileSync(filePath)).digest('hex');
+  return sha256FileRange(filePath);
 }
 
 function temporaryArchivePath(paths: StoragePaths, backupId: string): string {
@@ -230,6 +230,8 @@ export interface InspectArchiveOptions {
   readonly contractVersion: string;
   /** Internal pre-registration validation only; never used by import/preview/restore. */
   readonly allowPrepared?: boolean;
+  /** Hash already checked against the registered archive by the caller. */
+  readonly precomputedFileHash?: string;
 }
 
 /** 只读校验：格式/完整性/清单/schema 兼容性/业务不变量。任何失败都不触碰 active。 */
@@ -276,9 +278,7 @@ export function inspectBackupArchive(
     if (!ledger || ledger.id !== manifest.ledgerId || ledger.data_revision!==manifest.snapshotRevision || manifest.contractVersion!==meta.contractVersion) {
       return { ok: false, code: 'BACKUP_INVALID', reason: 'LEDGER_MISMATCH' };
     }
-    const bytes=readFileSync(archivePath);
-    let success=verifyBackupSuccess(bytes,manifest,options.allowPrepared);
-    if(manifest.successVersion===PREPARED_VERSION)success=readVerifiedCompletion(archivePath,bytes,manifest);
+    const success = inspectBackupWitnessFile(archivePath, manifest, options.allowPrepared, options.precomputedFileHash);
     return {
       ok: true,
       archive: {
@@ -306,8 +306,8 @@ export function stageArchiveDatabase(archivePath: string, destination: string): 
   mkdirSync(path.dirname(destination), { recursive: true });
   regularPath(destination,path.dirname(path.dirname(destination)),false);
   copyFileSync(archivePath, destination);
-  const bytes=readFileSync(destination),payloadSize=backupPayloadSize(bytes);
-  if(payloadSize!==bytes.length)truncateSync(destination,payloadSize);
+  const payloadSize = backupPayloadSizeFile(destination);
+  if (payloadSize !== statSync(destination).size) truncateSync(destination, payloadSize);
   const staged=openSqlite(destination,{configure:false});
   try { const manifest=readManifest(staged); if(manifest?.contentVersion===CONTENT_VERSION) extractAttachments(staged,destination); else staged.exec('DROP TABLE IF EXISTS backup_manifest'); }
   finally { staged.close(); }

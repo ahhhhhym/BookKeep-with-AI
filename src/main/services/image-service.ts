@@ -97,6 +97,7 @@ export class ImageService {
         private readonly clock = Date.now,
         private readonly limits: Readonly<{ maxStageFiles?: number; maxStageBytes?: number }> = {},
     ) {
+        if (store.snapshot().recoveryRequired) return;
         this.cleanStages();
         const cleanup = this.store.withImports(false, c => c.db.prepare<AssetRow>("SELECT * FROM image_asset WHERE retention='prepared_only' AND (original_ref IS NOT NULL OR prepared_ref IS NOT NULL)").all());
         for (const row of cleanup) {
@@ -107,6 +108,7 @@ export class ImageService {
         }
     }
     private purgeOriginal(id: string): void {
+        this.store.assertWritable();
         const row = this.asset(id);
         if (row.retention !== 'prepared_only' || (!row.original_ref && !row.prepared_ref))
             return;
@@ -195,10 +197,20 @@ export class ImageService {
             closeSync(fd);
         }
     }
+    clearStaleEpochResources(): void {
+        // Tokens belong to the generation that issued them, including its ledger.
+        this.resources.clear();
+    }
     /** Called only by main native picker or isolated preload webUtils; never public path API. */
-    select(paths: string[], source: 'selection' | 'drop'): {
+    select(paths: string[], source: 'selection' | 'drop', expectedEpoch?: string): {
         tokens: string[];
     } {
+        const checkEpoch = () => {
+            if (expectedEpoch !== undefined && this.store.currentEpoch !== expectedEpoch)
+                throw new AppError('STALE_EPOCH');
+        };
+        checkEpoch();
+        this.store.assertWritable();
         this.cleanStages();
         if (paths.length > 20)
             throw new AppError('BATCH_LIMIT');
@@ -238,6 +250,7 @@ export class ImageService {
                 written.push(metadata);
                 tokens.push(token);
             }
+            checkEpoch();
         }
         catch (error) {
             let rollbackFailed = false;

@@ -2,7 +2,8 @@
 
 import { app, BrowserWindow, dialog, safeStorage, session, powerMonitor, shell } from 'electron';
 import {randomUUID} from 'node:crypto';
-import {CloseHandshake} from './services/window-close-guard';
+import { CloseHandshake, type CloseRequest } from './services/window-close-guard';
+import { createPostRestoreReconciler } from './services/post-restore';
 import { APP_DISPLAY_NAME } from '../shared/constants';
 import { AppError } from '../shared/errors';
 import { capturePages } from './capture';
@@ -51,6 +52,7 @@ let mainWindow: BrowserWindow | null = null;
 let store: LedgerStore | null = null;
 let secrets: SecretStore | null = null;
 let dataset: DatasetService | null = null;
+let rendererStartupFailed = false;
 
 app.setAppUserModelId('ai.bookkeep.desktop');
 if (storage.ok) {
@@ -63,22 +65,9 @@ function hardenWebContents(contents: Electron.WebContents): void {
   attachNavigationGuards(contents, allowedOrigins);
 }
 
-function waitForRenderer(window: BrowserWindow, timeoutMs = 30_000): Promise<boolean> {
-  return new Promise((resolve) => {
-    let settled = false;
-    const finish = (loaded: boolean): void => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      resolve(loaded);
-    };
-    const timer = setTimeout(() => finish(false), timeoutMs);
-    window.webContents.once('did-finish-load', () => finish(true));
-    window.webContents.once('did-fail-load', (_event, code, _description) => {
-      console.error(`[bookkeep] renderer load failed: ${code}`);
-      finish(false);
-    });
-  });
+function dialogParent(): BrowserWindow {
+  if (!mainWindow || mainWindow.isDestroyed()) throw new AppError('STATE_CONFLICT');
+  return mainWindow;
 }
 
 function startupErrorText(error: unknown): string {
@@ -147,7 +136,7 @@ async function bootstrap(): Promise<void> {
   try {
     store = LedgerStore.open({ layout: storage.layout, appVersion: app.getVersion() });
     // 启动幂等兜底：不同启动次数/不同 mutationId 都不会产生第二个默认账本或重复分类。
-    store.ensureDefault();
+    if (!store.snapshot().recoveryRequired) store.ensureDefault();
   } catch (error) {
     reportStartupFailure(error);
     return;
@@ -172,59 +161,206 @@ async function bootstrap(): Promise<void> {
   });
   secrets = new SecretStore(storage.layout.secrets, safeStorage);
   const probe = new ProbeService(secrets, path.join(__dirname, 'probe/s09-receipt-v1.png'), storage.layout.logs);
-  recognition=new RecognitionService(store,images,secrets);
-  try {dataset=createDatasetService(store,images,secrets);}catch{console.warn('[bookkeep] dataset recovery required');}
-  const maintenance=new MaintenanceService(store,{
-    save:async name=>{const r=await dialog.showSaveDialog(mainWindow!,{title:'选择保存位置',defaultPath:name});return r.canceled?null:r.filePath??null;},
-    open:async()=>{const r=await dialog.showOpenDialog(mainWindow!,{title:'选择BookKeepAI备份（不含数据集）',properties:['openFile'],filters:[{name:'BookKeepAI备份',extensions:['bkdb']}]});return r.canceled?null:r.filePaths[0]??null;},
-  },()=>mainWindow?.webContents.id??null);
-  const activity=new ReviewActivityService(store);
-  let closePermit=false, fallbackOpen=false;
-  const closeGuard=new CloseHandshake(()=>store!.currentEpoch,r=>{mainWindow?.webContents.send('window.closeRequested',r);setTimeout(()=>{if(closeGuard.currentRequest?.requestId===r.requestId&&closeGuard.awaitingResponse)void fallbackClose(r.requestId);},10000);},()=>{closePermit=true;setImmediate(()=>mainWindow?.close());},randomUUID);
-  async function fallbackClose(requestId:string|null=null){
-    if(requestId&&closeGuard.currentRequest?.requestId!==requestId)return;
-    if(fallbackOpen||!mainWindow||mainWindow.isDestroyed())return;fallbackOpen=true;
-    try{const r=await dialog.showMessageBox(mainWindow,{type:'warning',message:'窗口尚未完成保存检查',detail:'强制关闭可能丢失未保存的修改。',buttons:['继续等待','取消关闭','强制关闭'],defaultId:0,cancelId:1});
-      if(requestId&&closeGuard.currentRequest?.requestId!==requestId)return;
-      if(r.response===2){closePermit=true;mainWindow.close();}else if(r.response===1){const request=closeGuard.currentRequest;closeGuard.reset();mainWindow.webContents.send('window.closeCancelled',{requestId:request?.requestId??null,dataEpoch:store!.currentEpoch});}else setTimeout(()=>void fallbackClose(requestId),10000);
-    }finally{fallbackOpen=false;}
+  const activeStore = store;
+  const activeSecrets = secrets;
+  const createRecognition = () => new RecognitionService(activeStore, images, activeSecrets);
+  const createDataset = () => createDatasetService(activeStore, images, activeSecrets);
+  recognition = createRecognition();
+  if (!activeStore.snapshot().recoveryRequired) {
+    try { dataset = createDataset(); }
+    catch { console.warn('[bookkeep] dataset recovery required'); }
   }
+  const activeMaintenance = new MaintenanceService(activeStore, {
+    save: async name => {
+      const result = await dialog.showSaveDialog(dialogParent(), { title: '选择保存位置', defaultPath: name });
+      return result.canceled ? null : result.filePath ?? null;
+    },
+    open: async () => {
+      const result = await dialog.showOpenDialog(dialogParent(), {
+        title: '选择BookKeepAI备份（不含数据集）', properties: ['openFile'],
+        filters: [{ name: 'BookKeepAI备份', extensions: ['bkdb'] }],
+      });
+      return result.canceled ? null : result.filePaths[0] ?? null;
+    },
+  }, () => mainWindow?.webContents.id ?? null);
+  app.prependOnceListener('will-quit', () => {
+    try { activeMaintenance.dispose(); }
+    catch { console.warn('[bookkeep] backup artifact cleanup failed'); }
+  });
+  const activity = new ReviewActivityService(activeStore);
+  let closePermit = false;
+  let fallbackTimer: ReturnType<typeof setTimeout> | undefined;
+  let fallbackDialog: { requestId: string | null; epoch: string } | null = null;
+
+  function clearFallbackTimer(): void {
+    clearTimeout(fallbackTimer);
+    fallbackTimer = undefined;
+  }
+  function scheduleFallback(action: () => void): void {
+    clearFallbackTimer();
+    fallbackTimer = setTimeout(() => {
+      fallbackTimer = undefined;
+      action();
+    }, 10_000);
+  }
+  function sendCloseCancelled(requestId: string | null, dataEpoch: string): void {
+    const window = mainWindow;
+    if (window && !window.isDestroyed() && !window.webContents.isDestroyed())
+      window.webContents.send('window.closeCancelled', { requestId, dataEpoch });
+  }
+  const closeGuard = new CloseHandshake(
+    () => activeStore.currentEpoch,
+    request => {
+      try { dialogParent().webContents.send('window.closeRequested', request); }
+      catch {
+        if (closeGuard.setReady(false)) closeInterrupted();
+        return;
+      }
+      scheduleFallback(() => {
+        if (closeGuard.currentRequest === request && closeGuard.awaitingResponse)
+          void fallbackClose(request.requestId);
+      });
+    },
+    () => {
+      closePermit = true;
+      setImmediate(() => {
+        if (mainWindow && !mainWindow.isDestroyed()) mainWindow.close();
+      });
+    },
+    randomUUID,
+    { onCleared: clearFallbackTimer },
+  );
+  function closeInterrupted(): void {
+    if (fallbackDialog?.epoch === activeStore.currentEpoch) fallbackDialog.requestId = null;
+    void fallbackClose(null);
+  }
+  async function fallbackClose(requestId: string | null = null): Promise<void> {
+    const window = mainWindow;
+    if (fallbackDialog || !window || window.isDestroyed() || closePermit) return;
+    if (requestId !== null && closeGuard.currentRequest?.requestId !== requestId) return;
+    clearFallbackTimer();
+    const attempt = { requestId, epoch: activeStore.currentEpoch };
+    fallbackDialog = attempt;
+    try {
+      const result = await dialog.showMessageBox(window, {
+        type: 'warning', message: '窗口尚未完成保存检查', detail: '强制关闭可能丢失未保存的修改。',
+        buttons: ['继续等待', '取消关闭', '强制关闭'], defaultId: 0, cancelId: 1,
+      });
+      if (fallbackDialog !== attempt || window.isDestroyed() || closePermit || activeStore.currentEpoch !== attempt.epoch)
+        return;
+      if (attempt.requestId !== null && closeGuard.currentRequest?.requestId !== attempt.requestId) return;
+      if (result.response === 2) {
+        closeGuard.reset();
+        closePermit = true;
+        window.close();
+      } else if (result.response === 1) {
+        const request = closeGuard.currentRequest;
+        closeGuard.reset();
+        sendCloseCancelled(request?.requestId ?? null, attempt.epoch);
+      } else {
+        scheduleFallback(() => void fallbackClose(attempt.requestId));
+      }
+    } catch {
+      console.warn('[bookkeep] close confirmation failed');
+    } finally {
+      if (fallbackDialog === attempt) fallbackDialog = null;
+    }
+  }
+  let interruptedClose: CloseRequest | null = null;
+  const reconcileAfterRestore = createPostRestoreReconciler({
+    store: activeStore,
+    resetClose: () => {
+      interruptedClose = closeGuard.currentRequest;
+      closeGuard.reset();
+      clearFallbackTimer();
+      fallbackDialog = null;
+    },
+    notifyCloseCancelled: () => {
+      if (interruptedClose) {
+        sendCloseCancelled(interruptedClose.requestId, interruptedClose.dataEpoch);
+        interruptedClose = null;
+      }
+    },
+    resetImages: () => images.clearStaleEpochResources(),
+    resetMaintenance: () => activeMaintenance.syncGeneration(),
+    get recognition() { return recognition; },
+    set recognition(value) { recognition = value; },
+    createRecognition,
+    get dataset() { return dataset; },
+    set dataset(value) { dataset = value; },
+    createDataset,
+  });
   registerIpcHandlers(router, {
-    closeGuard,openBillingDocs:()=>shell.openExternal('https://api-docs.deepseek.com/zh-cn/quick_start/pricing/'),
-    maintenance,activity,
-    dataset:dataset??undefined,
+    closeGuard, onCloseInterrupted: closeInterrupted,
+    openBillingDocs: () => shell.openExternal('https://api-docs.deepseek.com/zh-cn/quick_start/pricing/'),
+    maintenance: activeMaintenance, activity,
+    get dataset() { return dataset ?? undefined; },
     saveDataset: async (artifactId, mutationId) => {
       if (!dataset) throw new AppError('RECOVERY_REQUIRED');
+      const expectedEpoch = activeStore.currentEpoch;
+      const expectedLedgerId = activeStore.currentLedgerId;
       return dataset.saveArtifact(artifactId, async () => {
-        const result = await dialog.showOpenDialog(mainWindow!, {
+        const result = await dialog.showOpenDialog(dialogParent(), {
           title: '选择数据集保存目录（将在其中建立独立导出文件夹）',
           properties: ['openDirectory', 'createDirectory'],
         });
+        if (activeStore.currentEpoch !== expectedEpoch || activeStore.currentLedgerId !== expectedLedgerId)
+          throw new AppError('STALE_EPOCH');
         return result.canceled ? null : result.filePaths[0] ?? null;
       }, mutationId);
     },
-    store,
-    reviewOwner:()=>mainWindow?.webContents.id??null,
-    secrets, probe, images, get recognition(){return recognition!;},
-    onRestored:()=>{const oldClose=closeGuard.currentRequest;closeGuard.reset();if(oldClose)mainWindow?.webContents.send('window.closeCancelled',oldClose);recognition?.shutdown();try{dataset?.resetEpoch();}catch{console.warn('[bookkeep] dataset epoch reset requires recovery');}recognition=new RecognitionService(store!,images,secrets!);},
-    selectImages: async()=>{ const result=await dialog.showOpenDialog(mainWindow!,{title:"选择消费图片",properties:["openFile","multiSelections"],filters:[{name:"JPEG / PNG / WebP",extensions:["jpg","jpeg","png","webp"]}]}); return result.canceled?[]:result.filePaths; },
+    store: activeStore,
+    reviewOwner: () => mainWindow?.webContents.id ?? null,
+    secrets: activeSecrets, probe, images,
+    get recognition() {
+      if (!recognition) throw new AppError('RECOVERY_REQUIRED');
+      return recognition;
+    },
+    onRestored: () => {
+      if (!activeStore.snapshot().recoveryRequired) reconcileAfterRestore();
+    },
+    selectImages: async () => {
+      const result = await dialog.showOpenDialog(dialogParent(), {
+        title: '选择消费图片', properties: ['openFile', 'multiSelections'],
+        filters: [{ name: 'JPEG / PNG / WebP', extensions: ['jpg', 'jpeg', 'png', 'webp'] }],
+      });
+      return result.canceled ? [] : result.filePaths;
+    },
   });
 
   const created = createMainWindow({
     preloadPath: resolvePreloadPath(__dirname),
     devServerUrl,
     allowedOrigins,
-    show: !selfTestMode,
+    show: false,
   });
   mainWindow = created.window;
 
   const window = created.window;
-  window.on('close',event=>{if(selfTestMode||captureDir||closePermit)return;event.preventDefault();if(!closeGuard.request())void fallbackClose();});
-  window.webContents.on('will-prevent-unload',event=>{if(closePermit)event.preventDefault();});
-  const resumed=()=>{if(!window.isDestroyed())window.webContents.send('window.runtimeResumed');};powerMonitor.on('resume',resumed);
-  window.once('closed',()=>powerMonitor.removeListener('resume',resumed));
-  window.webContents.on('render-process-gone',()=>closeGuard.setReady(false));
-  const loaded = await waitForRenderer(window);
+  window.on('close', event => {
+    if (selfTestMode || captureDir || closePermit) return;
+    event.preventDefault();
+    if (!fallbackDialog && !closeGuard.request()) void fallbackClose();
+  });
+  window.webContents.on('will-prevent-unload', event => { if (closePermit) event.preventDefault(); });
+  const resumed = () => { if (!window.isDestroyed()) window.webContents.send('window.runtimeResumed'); };
+  const unresponsive = () => {
+    if (closeGuard.outstanding) void fallbackClose(closeGuard.currentRequest?.requestId ?? null);
+  };
+  powerMonitor.on('resume', resumed);
+  window.on('unresponsive', unresponsive);
+  window.webContents.on('render-process-gone', () => {
+    if (closeGuard.setReady(false)) closeInterrupted();
+  });
+  window.once('closed', () => {
+    window.removeListener('unresponsive', unresponsive);
+    powerMonitor.removeListener('resume', resumed);
+    closeGuard.reset();
+    clearFallbackTimer();
+    fallbackDialog = null;
+    if (mainWindow === window) mainWindow = null;
+  });
+  const loaded = await created.loaded;
 
   if (captureDir) {
     if (!loaded) {
@@ -232,6 +368,7 @@ async function bootstrap(): Promise<void> {
       app.exit(1);
       return;
     }
+    if (!selfTestMode && !window.isDestroyed()) window.show();
     const files = await capturePages(window, captureDir);
     console.log(`[bookkeep] captured ${files.length} pages -> ${captureDir}`);
     router.dispose();
@@ -240,8 +377,23 @@ async function bootstrap(): Promise<void> {
   }
 
   if (!selfTestMode) {
-    if (loaded) window.show();
-    if (store.snapshot().recoveryRequired) {
+    if (!loaded || window.isDestroyed()) {
+      rendererStartupFailed = true;
+      console.error('[bookkeep] renderer failed to load');
+      try {
+        dialog.showErrorBox(`${APP_DISPLAY_NAME} 界面加载失败`, '应用界面未能正常加载，请重试启动或重新安装应用。现有账本数据未被修改。');
+      } finally {
+        try { router.dispose(); } catch { console.warn('[bookkeep] startup cleanup failed'); }
+        try { activeMaintenance.dispose(); } catch { console.warn('[bookkeep] startup cleanup failed'); }
+        try { activeStore.close(); } catch { console.warn('[bookkeep] startup cleanup failed'); }
+        store = null;
+        if (!window.isDestroyed()) window.destroy();
+        app.exit(1);
+      }
+      return;
+    }
+    window.show();
+    if (activeStore.snapshot().recoveryRequired) {
       void dialog.showMessageBox(window, {
         type: 'warning',
         title: `${APP_DISPLAY_NAME} 恢复模式`,
@@ -280,7 +432,7 @@ async function bootstrap(): Promise<void> {
 }
 
 app.on('second-instance', () => {
-  if (!mainWindow) return;
+  if (!mainWindow || mainWindow.isDestroyed() || !mainWindow.isVisible()) return;
   if (mainWindow.isMinimized()) mainWindow.restore();
   mainWindow.show();
   mainWindow.focus();
@@ -303,7 +455,7 @@ if (!singleInstanceLocked) {
 } else {
   app.on('web-contents-created', (_event, contents) => hardenWebContents(contents));
   app.on('window-all-closed', () => {
-    if (!selfTestMode) app.quit();
+    if (!selfTestMode && !rendererStartupFailed) app.quit();
   });
   app
     .whenReady()

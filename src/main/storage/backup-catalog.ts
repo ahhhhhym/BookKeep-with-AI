@@ -25,7 +25,7 @@ import {
   sha256File,
 } from './backup-archive';
 import { backupArchivePath, backupArchiveRef, type StoragePaths } from './layout';
-import {PREPARED_VERSION,verifyPreparedBackup,readVerifiedCompletion} from './backup-success';
+import { PREPARED_VERSION, inspectBackupWitnessFile, type SuccessManifest } from './backup-success';
 import {AppError} from '../../shared/errors';
 
 export const BACKUP_CATALOG_VERSION = 'bk-backup-catalog.v1';
@@ -365,9 +365,7 @@ function discoverEntry(paths: StoragePaths, id: string): BackupCatalogEntry | nu
     const hash = sha256File(archivePath);
     let finalTime:string|null=manifest.createdAt;
     if(manifest.successVersion===PREPARED_VERSION){
-      const bytes=readFileSync(archivePath),m=manifest as {successVersion:string;backupKind:string;backupId:string;ledgerId:string;createdAt:string;verificationKey:string};
-      verifyPreparedBackup(bytes,m);
-      finalTime=readVerifiedCompletion(archivePath,bytes,m)?.succeededAt??null;
+      finalTime = inspectBackupWitnessFile(archivePath, manifest as SuccessManifest, false, hash)?.succeededAt ?? null;
     }
     return {
       id,

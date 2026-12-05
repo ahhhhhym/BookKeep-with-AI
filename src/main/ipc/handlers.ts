@@ -23,6 +23,7 @@ import type { DatasetService } from '../services/dataset/store';
 
 export interface HandlerDependencies {
   readonly closeGuard?:import('../services/window-close-guard').CloseHandshake;
+  readonly onCloseInterrupted?: () => void;
   readonly openBillingDocs?:()=>Promise<void>;
   readonly maintenance: import('../services/maintenance-service').MaintenanceService;
   readonly activity: import('../services/review-activity').ReviewActivityService;
@@ -40,7 +41,10 @@ export interface HandlerDependencies {
 
 export function registerIpcHandlers(router: IpcRouter, deps: HandlerDependencies): void {
   router.handle(CHANNEL_SPECS.privacyCopy,()=>{clipboard.writeText(privacyText());return {copied:true as const,version:PRIVACY_VERSION};});
-  router.handle(CHANNEL_SPECS.windowCloseReady,r=>{deps.closeGuard?.setReady(r.payload.ready);return null;});
+  router.handle(CHANNEL_SPECS.windowCloseReady, r => {
+    if (deps.closeGuard?.setReady(r.payload.ready)) deps.onCloseInterrupted?.();
+    return null;
+  });
   router.handle(CHANNEL_SPECS.windowResolveClose,r=>{if(!deps.closeGuard)throw new AppError('STATE_CONFLICT');deps.closeGuard.resolve(r.payload.requestId,r.dataEpoch!,r.payload.decision);return null;});
   router.handle(CHANNEL_SPECS.windowBillingDocs,async()=>{await deps.openBillingDocs?.();return null;});
   const foregroundClock = new ForegroundClock();
@@ -84,7 +88,14 @@ export function registerIpcHandlers(router: IpcRouter, deps: HandlerDependencies
   router.handle(CHANNEL_SPECS.datasetRead,r=>dataset().read(r.payload));
   router.handle(CHANNEL_SPECS.datasetCommand,r=>dataset().command(r.payload.command,r.mutationId!));
   router.handle(CHANNEL_SPECS.datasetSave,r=>{dataset();if(!deps.saveDataset)throw new AppError('NOT_IMPLEMENTED');return deps.saveDataset(r.payload.artifactId,r.mutationId!);});
-  router.handle(CHANNEL_SPECS.imageSelect, async () => deps.images.select(await deps.selectImages(), 'selection'));
+  router.handle(CHANNEL_SPECS.imageSelect, async () => {
+    const expectedEpoch = deps.store.currentEpoch;
+    const expectedLedgerId = deps.store.currentLedgerId;
+    const paths = await deps.selectImages();
+    if (deps.store.currentEpoch !== expectedEpoch || deps.store.currentLedgerId !== expectedLedgerId)
+      throw new AppError('STALE_EPOCH');
+    return deps.images.select(paths, 'selection', expectedEpoch);
+  });
   router.handle(CHANNEL_SPECS.imageDrop, r => deps.images.select(r.payload.paths,'drop'));
   router.handle(CHANNEL_SPECS.imageImport, r => deps.images.import(r.payload,r.mutationId!));
   router.handle(CHANNEL_SPECS.imagePrepare, r => deps.images.prepare(r.payload,r.mutationId!));
@@ -193,7 +204,10 @@ export function registerIpcHandlers(router: IpcRouter, deps: HandlerDependencies
       });
     }
     const result=deps.store.restoreBackup(request.payload, request.mutationId);
-    if('newDataEpoch' in result&&!result.replayed)deps.onRestored();
+    if ('newDataEpoch' in result) {
+      try { deps.onRestored(); }
+      catch { console.warn('[bookkeep] post-restore reconciliation failed'); }
+    }
     return result;
   });
 

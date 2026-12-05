@@ -9,6 +9,7 @@ import type { ImageService } from './image-service';
 import { change, type ImportContext } from './import-context';
 import { createTokenCodec, type TokenCodec } from './signed-token';
 import { insertAuditEvent } from '../db/audit-repo';
+import { tableExists } from '../db/sqlite';
 import { hashPayload } from './canonical';
 import { recognizeReceipt, type ReceiptRequest } from './providers/receipt';
 import type { SecretStore } from './settings/ai-settings';
@@ -134,7 +135,10 @@ export class RecognitionService {
         this.epoch = store.currentEpoch;
         this.codec = createTokenCodec(randomBytes(32), this.clock);
         // Startup recovery is real SQLite, with no automatic network dispatch.
-        const has = store.withImports(false, c => c.db.prepare('SELECT id FROM import_job WHERE ledger_id=? AND status IN(\'queued\',\'processing\') LIMIT 1').get(c.ledgerId));
+        if (store.snapshot().recoveryRequired) return;
+        const has = store.withImports(false, c => {
+            return tableExists(c.db, 'import_job') && c.db.prepare("SELECT id FROM import_job WHERE ledger_id=? AND status IN('queued','processing') LIMIT 1").get(c.ledgerId);
+        });
         if (has)
             change(store, 'recognition.recover', null, {}, c => {
                 c.db.prepare("UPDATE import_job SET status='failed',error_code='INTERRUPTED',finished_at=?,request_id=NULL,generation=generation+1,version=version+1,next_attempt_at=NULL,needs_consent=1,updated_at=? WHERE ledger_id=? AND status='processing'").run(this.now(), this.now(), c.ledgerId);

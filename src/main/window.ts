@@ -23,6 +23,7 @@ export interface CreatedMainWindow {
   readonly window: BrowserWindow;
   /** 创建时确实生效的 webPreferences（用于自检记录；运行时隔离另有行为证据）。 */
   readonly preferences: SecureWebPreferences;
+  readonly loaded: Promise<boolean>;
 }
 
 export function resolvePreloadPath(mainDir: string): string {
@@ -60,9 +61,43 @@ export function createMainWindow(options: MainWindowOptions): CreatedMainWindow 
   followWindowAppearance(window);
 
   attachNavigationGuards(window.webContents, options.allowedOrigins);
-  void window.loadURL(target);
+  const loaded = waitForRenderer(window, 30_000, () => window.loadURL(target));
 
-  return { window, preferences };
+  return { window, preferences, loaded };
+}
+
+export function waitForRenderer(
+  window: BrowserWindow,
+  timeoutMs = 30_000,
+  load?: () => Promise<void>,
+): Promise<boolean> {
+  if (window.isDestroyed()) return Promise.resolve(false);
+  const contents = window.webContents;
+  return new Promise(resolve => {
+    let settled = false;
+    const finish = (loaded: boolean) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      contents.removeListener('did-finish-load', didFinish);
+      contents.removeListener('did-fail-load', didFail);
+      window.removeListener('closed', closed);
+      resolve(loaded);
+    };
+    const didFinish = () => finish(true);
+    const didFail = (_event: Electron.Event, _code: number, _description: string, _url: string, isMainFrame: boolean) => {
+      if (isMainFrame !== false) finish(false);
+    };
+    const closed = () => finish(false);
+    const timer = setTimeout(closed, timeoutMs);
+    contents.once('did-finish-load', didFinish);
+    contents.on('did-fail-load', didFail);
+    window.once('closed', closed);
+    if (load) {
+      try { void load().catch(closed); }
+      catch { closed(); }
+    }
+  });
 }
 
 /** 进程级硬化：任何 webContents 都继承同一策略。 */

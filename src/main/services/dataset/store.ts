@@ -178,22 +178,23 @@ export class DatasetService {
     private file(...parts: string[]) { return this.safe(path.join(this.root, ...parts)); }
     private identityKeys(s: Sample) { return [...new Set([s.preparedHash, s.originalHash].map(h => hashPayload(['test-hash', h])).concat(this.relationKeys(s)))]; }
     private reconcileContacts() {
-        const before = [...this.contactKeys].sort().join();
-        for (const h of this.state.retiredTestHashes) this.contactKeys.add(hashPayload(['test-hash', h]));
+        const contacts = new Set(this.contactKeys);
+        for (const h of this.state.retiredTestHashes) contacts.add(hashPayload(['test-hash', h]));
         for (const v of this.state.versions.filter(v => v.contaminated))
             for (const s of v.samples.filter(s => v.splits[s.id] === 'test'))
-                for (const key of this.identityKeys(s)) this.contactKeys.add(key);
+                for (const key of this.identityKeys(s)) contacts.add(key);
         const all = [...Object.values(this.state.samples).flat(), ...this.state.versions.flatMap(v => v.samples)];
         let changed = true;
         while (changed) {
             changed = false;
             for (const s of all) {
                 const keys = this.identityKeys(s);
-                if (keys.some(k => this.contactKeys.has(k))) for (const k of keys) if (!this.contactKeys.has(k)) { this.contactKeys.add(k); changed = true; }
+                if (keys.some(k => contacts.has(k))) for (const k of keys) if (!contacts.has(k)) { contacts.add(k); changed = true; }
             }
         }
-        if (!existsSync(this.contactFile) || before !== [...this.contactKeys].sort().join())
-            atomic(this.contactFile, canonicalJson({schema:'bk-test-contacts.v1', keys:[...this.contactKeys].sort()}));
+        if (!existsSync(this.contactFile) || contacts.size !== this.contactKeys.size)
+            atomic(this.contactFile, canonicalJson({schema:'bk-test-contacts.v1', keys:[...contacts].sort()}));
+        this.contactKeys = contacts;
         for (const v of this.state.versions)
             if (v.samples.some(s => this.identityKeys(s).some(k => this.contactKeys.has(k)))) {
                 v.contaminated = true;
@@ -204,13 +205,23 @@ export class DatasetService {
             }
     }
     private persist() { this.reconcileContacts(); atomic(this.stateFile, canonicalJson(this.state)); }
-    private current() { if (this.closed)
-        error('STATE_CONFLICT'); if (this.env.ledgerId() !== this.state.ledgerId)
-        error('STALE_EPOCH'); if (this.state.epoch !== this.env.epoch()) {
+    get boundLedgerId(): string { return this.state.ledgerId; }
+    private current() {
+        if (this.closed) error('STATE_CONFLICT');
+        if (this.env.ledgerId() !== this.boundLedgerId) error('STALE_EPOCH');
+        const epoch = this.env.epoch();
+        const previousEpoch = this.state.epoch;
+        if (previousEpoch === epoch) return;
         this.shutdownRuns('STALE_EPOCH');
-        this.state.epoch = this.env.epoch();
-        this.persist();
-    } }
+        this.state.epoch = epoch;
+        try {
+            this.persist();
+        } catch (err) {
+            // Aborted runs stay stopped and are persisted on the next attempt.
+            this.state.epoch = previousEpoch;
+            throw err;
+        }
+    }
     private head(image: string, purpose: 'dataset' | 'recognition') { return this.state.consents.filter(c => c.imageAssetId === image && c.purpose === purpose).at(-1) ?? null; }
     private rightsValid(rights: Rights, purpose?: Purpose) { return rights.licenseStatus === 'allowed' && rights.redactionStatus === 'approved' && Date.parse(rights.retainUntil) > this.clock() && Date.parse(rights.reviewAt) > this.clock() && (!purpose || rights.purposes.includes(purpose)); }
     private authorized(s: Sample, purpose?: Purpose) {
@@ -1002,7 +1013,7 @@ export class DatasetService {
         }
         atomic(this.withdrawalFile, canonicalJson(this.tombstones));
     }
-    shutdown() { this.shutdownRuns('INTERRUPTED'); this.persist(); this.closed = true; }
+    shutdown() { this.closed = true; this.shutdownRuns('INTERRUPTED'); this.persist(); }
     resetEpoch() { this.current(); }
     private relationKeys(s: Sample) { return [...s.relations.map(r => hashPayload(['relation', r])), ...(s.labels ?? []).map(l => hashPayload(['transaction', l.transactionId]))]; }
 }

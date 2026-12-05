@@ -8,7 +8,7 @@
  */
 
 import { randomUUID,createHash } from 'node:crypto';
-import { existsSync, rmSync, statSync, readFileSync } from 'node:fs';
+import { existsSync, linkSync, rmSync, statSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { CONTRACT_VERSION } from '../../shared/constants';
 import type {
@@ -33,6 +33,7 @@ import {
   createBackupArchive,
   inspectBackupArchive,
   sha256File,
+  SMALL_BACKUP_BYTES,
   stageArchiveDatabase,
 } from '../storage/backup-archive';
 import {
@@ -44,13 +45,16 @@ import {
 } from '../storage/backup-catalog';
 import { backupArchivePath, backupArchiveRef, generationDatabasePath, type StoragePaths } from '../storage/layout';
 import { findLastCommittedRestore, readRestoreLog } from '../storage/restore-log';
-import { regularPath } from '../storage/safe-file';
+import { readBoundedFile, regularPath } from '../storage/safe-file';
 import { readActivePointer } from '../storage/active-pointer';
 import { hashPayload } from './canonical';
 import type { TokenCodec } from './signed-token';
 import {atomicFile} from './image-service';
 import {backupSigningKey,sealBackup,verifyBackupSuccess,SUCCESS_VERSION,type BackupSuccess} from '../storage/backup-success';
-import {PREPARED_VERSION,COMPLETION_VERSION,sealPreparedBackup,completionCertificate,persistCompletion,verifyPreparedBackup} from '../storage/backup-success';
+import {
+  PREPARED_VERSION, COMPLETION_VERSION, sealPreparedBackup, persistCompletion, verifyPreparedBackup,
+  appendPreparedBackupFile, completionCertificateForPreparation, verifyPreparedBackupFile,
+} from '../storage/backup-success';
 import {restoreAchievements,recordBackupSuccess} from './achievement-service';
 
 const RESTORE_TOKEN_TTL_MS = 5 * 60_000;
@@ -168,9 +172,16 @@ function createProtocolBackup(env:BackupEnvironment,registration:{mutationId:str
  try {
   env.fault?.('backup-before-verify');
   if(!inspectBackupArchive(archive.archivePath,{latestSchemaVersion:meta.dbSchemaVersion,contractVersion:CONTRACT_VERSION,allowPrepared:true}).ok)throw new AppError('BACKUP_FAILED');
-  const preparedAt=nowIso(env.clock),bytes=sealPreparedBackup(readFileSync(archive.archivePath),{backupId:id,ledgerId:ledger.id,mutationId:registration.mutationId,kind:'manual',preparedAt},key.privateKey),hash=hashBytes(bytes);
-  verifyPreparedBackup(bytes,archive.manifest);
-  const artifact:BackupArtifactView={artifactId:id,displayName:`BookKeepAI-backup-${startedAt.slice(0,10)}.bkdb`,sha256:hash,byteSize:bytes.length,recordCount:null,createdAt:startedAt};
+  const preparedAt = nowIso(env.clock);
+  const input = { backupId: id, ledgerId: ledger.id, mutationId: registration.mutationId, kind: 'manual' as const, preparedAt };
+  const bytes = archive.byteSize <= SMALL_BACKUP_BYTES
+    ? sealPreparedBackup(readBoundedFile(archive.archivePath, SMALL_BACKUP_BYTES), input, key.privateKey)
+    : null;
+  if (!bytes) appendPreparedBackupFile(archive.archivePath, input, archive.sha256, key.privateKey);
+  const prepared = bytes ? verifyPreparedBackup(bytes, archive.manifest)! : verifyPreparedBackupFile(archive.archivePath, archive.manifest)!;
+  const hash = bytes ? hashBytes(bytes) : sha256File(archive.archivePath);
+  const byteSize = bytes?.length ?? statSync(archive.archivePath).size;
+  const artifact:BackupArtifactView={artifactId:id,displayName:`BookKeepAI-backup-${startedAt.slice(0,10)}.bkdb`,sha256:hash,byteSize,recordCount:null,createdAt:startedAt};
   upsertBackupCatalogEntry(env.paths,{id,ledgerId:ledger.id,kind:'manual',status:'processing',manifestVersion:BACKUP_MANIFEST_VERSION,dbSchemaVersion:meta.dbSchemaVersion,appVersion:env.appVersion,archiveHash:hash,archiveRef:archive.archiveRef,errorCode:null,finishedAt:null,version:1,createdAt:startedAt,updatedAt:preparedAt,origin:'created',integrity:'ok',conflictCode:null,conflictingHash:null},preparedAt);
   env.fault?.('backup-after-catalog');
   runInTransaction(env.db,()=>{
@@ -182,12 +193,14 @@ function createProtocolBackup(env:BackupEnvironment,registration:{mutationId:str
   });
   env.fault?.('backup-after-register');
   env.fault?.('backup-before-publish');
-  atomicFile(file,bytes);published=true;
+  if (bytes) atomicFile(file, bytes);
+  else linkSync(archive.archivePath, file);
+  published = true;
   env.fault?.('backup-after-publish');
   // Last necessary data-core I/O: verify the actual published immutable file, not a private buffer.
-  if(sha256File(file)!==hash||!inspectBackupArchive(file,{latestSchemaVersion:meta.dbSchemaVersion,contractVersion:CONTRACT_VERSION}).ok)throw new AppError('BACKUP_FAILED');
+  if(sha256File(file)!==hash||!inspectBackupArchive(file,{latestSchemaVersion:meta.dbSchemaVersion,contractVersion:CONTRACT_VERSION,precomputedFileHash:hash}).ok)throw new AppError('BACKUP_FAILED');
   const succeededAt=nowIso(env.clock);
-  const certificate=completionCertificate(bytes,archive.manifest,succeededAt,key.privateKey);
+  const certificate = completionCertificateForPreparation(prepared, hash, succeededAt, key.privateKey);
   env.fault?.('backup-before-completion-log');
   persistCompletion(file,certificate);
   env.fault?.('backup-after-completion-log');
@@ -491,6 +504,7 @@ export class BackupService {
     const inspection = inspectBackupArchive(archivePath, {
       latestSchemaVersion: this.deps.latestSchemaVersion,
       contractVersion: CONTRACT_VERSION,
+      precomputedFileHash: actualHash,
     });
     if (!inspection.ok) {
       throw new AppError(inspection.code, { details: { reason: inspection.reason } });
@@ -589,12 +603,14 @@ export class BackupService {
       throw new AppError('BACKUP_INVALID', { details: { reason: 'CATALOG_DB_HASH_MISMATCH' } });
     }
     const archivePath = this.requireArchivePath(row);
-    if (sha256File(archivePath) !== row.archive_hash) {
+    const actualHash = sha256File(archivePath);
+    if (actualHash !== row.archive_hash) {
       throw new AppError('HASH_MISMATCH', { details: { reason: 'ARCHIVE_HASH' } });
     }
     const inspection = inspectBackupArchive(archivePath, {
       latestSchemaVersion: this.deps.latestSchemaVersion,
       contractVersion: CONTRACT_VERSION,
+      precomputedFileHash: actualHash,
     });
     if (!inspection.ok) {
       throw new AppError(inspection.code, { details: { reason: inspection.reason } });
