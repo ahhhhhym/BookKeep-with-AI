@@ -8,6 +8,13 @@ pub const DEEPSEEK_MODEL: &str = "deepseek-flash";
 pub const PROMPT_VERSION: &str = "bk-prompt.v2-s09";
 pub const MOCK_MODEL: &str = "mock-deterministic-v1";
 pub const DEEPSEEK_ENDPOINT: &str = "https://api.deepseek.com/chat/completions";
+pub(crate) const MAX_SAFE_INTEGER: i64 = 9_007_199_254_740_991;
+
+pub(crate) fn safe_integer(value: &Value, min: i64, max: i64) -> Option<i64> {
+    let number = value.as_f64()?;
+    (number.fract() == 0.0 && number >= min as f64 && number <= max as f64).then_some(number as i64)
+}
+
 pub const MAX_IPC_PAYLOAD_BYTES: usize = 256 * 1024;
 
 const SAFE_DETAIL_KEYS: &[&str] = &[
@@ -46,13 +53,14 @@ pub fn is_uuid_v4(value: &str) -> bool {
         })
 }
 
+pub(crate) fn valid_secret(secret: &str) -> bool {
+    (1..=512).contains(&secret.len()) && secret.bytes().all(|byte| (0x21..=0x7e).contains(&byte))
+}
+
 pub fn validate_secret(value: &Value) -> Result<&str, AppError> {
     value
         .as_str()
-        .filter(|secret| {
-            (1..=512).contains(&secret.len())
-                && secret.bytes().all(|byte| (0x21..=0x7e).contains(&byte))
-        })
+        .filter(|secret| valid_secret(secret))
         .ok_or_else(|| AppError::new("SECRET_INVALID"))
 }
 
@@ -87,6 +95,7 @@ pub struct AppError {
     code: &'static str,
     field_errors: Vec<FieldIssue>,
     details: Map<String, Value>,
+    retry_after_ms: Option<u64>,
 }
 
 impl AppError {
@@ -95,6 +104,7 @@ impl AppError {
             code,
             field_errors: Vec::new(),
             details: Map::new(),
+            retry_after_ms: None,
         }
     }
 
@@ -120,6 +130,15 @@ impl AppError {
         self
     }
 
+    pub(crate) fn code(&self) -> &'static str {
+        self.code
+    }
+
+    pub(crate) fn with_retry_after(mut self, delay: u64) -> Self {
+        self.retry_after_ms = Some(delay);
+        self
+    }
+
     pub fn unexpected() -> Self {
         Self::new("INTERNAL_ERROR").with_details(json!({ "reason": "UNEXPECTED_FAILURE" }))
     }
@@ -138,7 +157,7 @@ impl AppError {
             field_errors,
             details: self.details.clone(),
             retryable: RETRYABLE_CODES.contains(&self.code),
-            retry_after_ms: None,
+            retry_after_ms: self.retry_after_ms,
         }
     }
 }

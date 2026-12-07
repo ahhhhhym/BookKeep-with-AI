@@ -1,3 +1,4 @@
+use super::canonical::hash_payload;
 use super::categories::SYSTEM_CATEGORIES;
 use super::query;
 use super::service;
@@ -29,6 +30,17 @@ pub(crate) struct LedgerContext<'a> {
     pub(crate) shell: &'a Path,
 }
 
+pub(crate) fn hash_import_payload(operation: &str, payload: &Value) -> String {
+    hash_payload(&json!({"operation":operation,"payload":payload}))
+}
+
+pub(crate) struct ImportContext<'a> {
+    pub db: &'a mut Connection,
+    pub ledger_id: &'a str,
+    pub epoch: &'a str,
+    pub directory: &'a Path,
+}
+
 pub(crate) struct LedgerStore {
     db: Connection,
     ledger_id: String,
@@ -36,6 +48,7 @@ pub(crate) struct LedgerStore {
     recovery: Option<&'static str>,
     cursor_key: [u8; 32],
     shell: PathBuf,
+    attachments: PathBuf,
     clock: fn() -> i64,
 }
 
@@ -53,8 +66,12 @@ impl LedgerStore {
             regular_path(path)?;
             fs::create_dir_all(path).map_err(|_| AppError::new("STORAGE_UNAVAILABLE"))?;
         }
-        let (db, meta, recovery) = match read_active_pointer(layout)? {
-            None => Self::create(layout)?,
+        let (db, meta, recovery, generation) = match read_active_pointer(layout)? {
+            None => {
+                let (db, meta, recovery) = Self::create(layout)?;
+                let generation = meta.generation.clone();
+                (db, meta, recovery, generation)
+            }
             Some(mut pointer) => {
                 let path = pointer.database_path(layout);
                 for sidecar in ["ledger.db-wal", "ledger.db-shm", "ledger.db-journal"] {
@@ -102,7 +119,7 @@ impl LedgerStore {
                     pointer.activated_at = now_iso();
                     let _ = write_active_pointer(layout, &pointer, false);
                 }
-                (db, meta, recovery)
+                (db, meta, recovery, pointer.generation_id)
             }
         };
         let ledger = service::default_ledger(&db)?;
@@ -120,6 +137,7 @@ impl LedgerStore {
             recovery,
             cursor_key,
             shell: layout.shell.clone(),
+            attachments: generations.join(generation).join("attachments"),
             clock,
         };
         if meta.schema_version >= 4 && store.recovery.is_none() {
@@ -205,7 +223,19 @@ impl LedgerStore {
         Ok(self.read_context())
     }
 
-    fn assert_writable(&self) -> Result<(), AppError> {
+    pub(crate) fn import_context(&mut self, write: bool) -> Result<ImportContext<'_>, AppError> {
+        if write {
+            self.assert_writable()?;
+        }
+        Ok(ImportContext {
+            db: &mut self.db,
+            ledger_id: &self.ledger_id,
+            epoch: &self.epoch,
+            directory: &self.attachments,
+        })
+    }
+
+    pub(crate) fn assert_writable(&self) -> Result<(), AppError> {
         match self.recovery {
             Some(recovery) => Err(reason("RECOVERY_REQUIRED", recovery)),
             None => Ok(()),

@@ -1,9 +1,11 @@
 use crate::appearance::{load_appearance, save_appearance, ThemeSource};
 use crate::envelope::{
-    build_error_envelope, build_ok_envelope, extract_request_id, is_uuid_v4, validate_request,
-    AppError, ChannelRule, EnvelopeBase, CANDIDATE_SCHEMA_VERSION, DEEPSEEK_ENDPOINT,
-    DEEPSEEK_MODEL, MOCK_MODEL, PROMPT_VERSION,
+    build_error_envelope, build_ok_envelope, extract_request_id, is_uuid_v4, safe_integer,
+    validate_request, AppError, ChannelRule, EnvelopeBase, FieldIssue, ValidatedRequest,
+    CANDIDATE_SCHEMA_VERSION, DEEPSEEK_ENDPOINT, DEEPSEEK_MODEL, MAX_SAFE_INTEGER, MOCK_MODEL,
+    PROMPT_VERSION,
 };
+use crate::images::{valid_rect, ImageService, SelectionSource};
 use crate::ledger::{
     achievements::{self, ForegroundClock, ForegroundSample},
     statistics,
@@ -12,7 +14,13 @@ use crate::ledger::{
 };
 use crate::paths::{resolve_storage_layout, StorageLayout};
 use crate::privacy::PRIVACY_VERSION;
+use crate::probe::{ProbeService, FIXTURE_ID};
+use crate::provider_transport::ReqwestTransport;
+use crate::rate_limit::{RateLimiter, SECRET_SUBMIT_RATE_LIMIT};
+use crate::secrets::{DpapiEncryption, SecretStore};
 use serde_json::{json, Map, Value};
+use std::collections::HashSet;
+use std::path::PathBuf;
 use std::sync::{
     atomic::{AtomicBool, AtomicI64, Ordering},
     Mutex,
@@ -28,12 +36,17 @@ pub struct AppState {
     pub(crate) appearance: Mutex<ThemeSource>,
     close_ready: AtomicBool,
     foreground_clock: Mutex<ForegroundClock>,
+    secrets: Mutex<SecretStore>,
+    secret_limiter: Mutex<RateLimiter>,
+    probe: ProbeService,
+    images: Mutex<ImageService>,
+    picker: Mutex<Box<dyn Fn() -> Vec<PathBuf> + Send>>,
 }
 
 impl AppState {
     pub fn from_layout(layout: Option<StorageLayout>) -> Self {
         let appearance = layout.as_ref().map(|layout| load_appearance(&layout.shell));
-        let (ledger, ledger_startup_error) = match layout.as_ref().map(LedgerStore::open) {
+        let (mut ledger, ledger_startup_error) = match layout.as_ref().map(LedgerStore::open) {
             Some(Ok(ledger)) => (Some(ledger), None),
             Some(Err(error)) => (None, Some(error)),
             None => (None, None),
@@ -42,11 +55,25 @@ impl AppState {
             .as_ref()
             .map(|ledger| ledger.epoch().to_owned())
             .or_else(|| layout.is_none().then(|| Uuid::new_v4().to_string()));
+        let images = ImageService::default();
+        if let Some(ledger) = ledger.as_mut() {
+            images.startup(ledger);
+        }
         let revision = ledger
             .as_ref()
             .and_then(|ledger| ledger.revision().ok())
             .unwrap_or(0);
+        let secrets = SecretStore::new(
+            layout.as_ref().map(|paths| paths.secrets.as_path()),
+            Box::new(DpapiEncryption),
+        );
+        let logs = layout.as_ref().map(|paths| paths.logs.clone());
         Self {
+            secrets: Mutex::new(secrets),
+            secret_limiter: Mutex::new(RateLimiter::new(SECRET_SUBMIT_RATE_LIMIT)),
+            probe: ProbeService::new(logs, Box::new(ReqwestTransport)),
+            images: Mutex::new(images),
+            picker: Mutex::new(Box::new(pick_images)),
             layout,
             data_epoch: Mutex::new(epoch),
             data_revision: AtomicI64::new(revision),
@@ -60,6 +87,38 @@ impl AppState {
 
     pub fn from_env() -> Self {
         Self::from_layout(resolve_storage_layout().ok())
+    }
+
+    pub(crate) fn authorize_image_drop(&self, paths: &[PathBuf]) {
+        if let Ok(ledger) = self.ledger.lock() {
+            if let Some(ledger) = ledger.as_ref() {
+                if let Ok(mut images) = self.images.lock() {
+                    images.authorize_drop(paths.to_vec(), ledger.epoch());
+                }
+            }
+        }
+    }
+
+    pub(crate) fn read_image_resource(&self, token: &str) -> Result<Vec<u8>, AppError> {
+        if !is_uuid_v4(token) {
+            return Err(AppError::new("PERMISSION_DENIED"));
+        }
+        let mut ledger = self.ledger.lock().map_err(|_| AppError::unexpected())?;
+        self.images
+            .lock()
+            .map_err(|_| AppError::unexpected())?
+            .read_resource(self.require_ledger(&mut ledger)?, token)
+    }
+
+    fn require_ledger<'a>(
+        &self,
+        ledger: &'a mut Option<LedgerStore>,
+    ) -> Result<&'a mut LedgerStore, AppError> {
+        ledger.as_mut().ok_or_else(|| {
+            self.ledger_startup_error
+                .clone()
+                .unwrap_or_else(|| AppError::new("STORAGE_UNAVAILABLE"))
+        })
     }
 
     pub(crate) fn sample_foreground(&self, foreground: bool) -> ForegroundSample {
@@ -100,13 +159,6 @@ const UNMIGRATED_CHANNELS: &[&str] = &[
     "dataset.command",
     "dataset.read",
     "dataset.save",
-    "image.delete",
-    "image.drop",
-    "image.import",
-    "image.prepare",
-    "image.resource",
-    "image.select",
-    "provider.probe",
     "recognition.cancel",
     "recognition.resume",
     "recognition.retry",
@@ -114,7 +166,6 @@ const UNMIGRATED_CHANNELS: &[&str] = &[
     "recognition.status",
     "review.activity",
     "review.metrics",
-    "settings.saveSecret",
     "skeleton.mockRecognition",
     "transaction.exportCsv",
     "window.openBillingDocs",
@@ -168,6 +219,16 @@ pub(crate) fn dispatch_ipc_with_foreground(
     };
     base.data_epoch = epoch.clone();
     drop(epoch);
+    // Native picker and HTTPS may block, so neither runs while holding the ledger mutex.
+    if matches!(channel, "provider.probe" | "image.select") {
+        let result =
+            dispatch_long_running(state, channel, &raw_request, base.data_epoch.as_deref());
+        base.data_revision = state.data_revision.load(Ordering::SeqCst);
+        if let Ok(epoch) = state.data_epoch.lock() {
+            base.data_epoch = epoch.clone();
+        }
+        return reply(base, result);
+    }
     let Ok(mut ledger) = state.ledger.lock() else {
         return build_error_envelope(base, AppError::unexpected().to_payload());
     };
@@ -196,6 +257,12 @@ pub(crate) fn dispatch_ipc_with_foreground(
                 ledger.dispatch(channel, &request)
             }
         })()
+    } else if let Some(spec) = image_rule(channel) {
+        (|| {
+            let request = validate_request(&spec, &raw_request, base.data_epoch.as_deref())?;
+            validate_image_input(channel, request.payload)?;
+            dispatch_image(state, state.require_ledger(&mut ledger)?, channel, &request)
+        })()
     } else {
         dispatch(
             state,
@@ -219,6 +286,10 @@ pub(crate) fn dispatch_ipc_with_foreground(
         state.data_revision.store(revision, Ordering::SeqCst);
     }
     base.data_revision = state.data_revision.load(Ordering::SeqCst);
+    reply(base, result)
+}
+
+fn reply(base: EnvelopeBase, result: Result<Value, AppError>) -> Value {
     match result {
         Ok(data) => build_ok_envelope(base, data),
         Err(error) => build_error_envelope(base, error.to_payload()),
@@ -246,6 +317,10 @@ fn dispatch(
         }
         "provider.capabilities" if provider_key == "providerId" => rule(true, &["providerId"]),
         "provider.capabilities" => rule(true, &["provider"]),
+        "settings.saveSecret" => ChannelRule {
+            optional_keys: &["secret", "persistence"],
+            ..mutation_rule(&["action", "expectedVersion"])
+        },
         "appearance.apply" => rule(false, &["source"]),
         "privacy.copy" => rule(false, &[]),
         "window.closeReady" => rule(false, &["ready"]),
@@ -263,23 +338,39 @@ fn dispatch(
             Ok(json!(*theme))
         }
         "appearance.apply" => apply_appearance(state, &request.payload["source"]),
-        "settings.ai" => Ok(json!({
-            "billingTarget": { "endpoint": DEEPSEEK_ENDPOINT, "model": DEEPSEEK_MODEL },
-            "provider": "deepseek",
-            "model": DEEPSEEK_MODEL,
-            "promptVersion": PROMPT_VERSION,
-            "schemaVersion": CANDIDATE_SCHEMA_VERSION,
-            "readiness": "needs_probe",
-            "secretMode": "absent",
-            "configured": false,
-            "settingsVersion": 0,
-            "ledgerId": ledger_id,
-        })),
-        "settings.status" | "settings.readStatus" => Ok(json!({
-            "configured": false, "mode": "absent", "encryptionAvailable": true,
-            "version": 0, "lastErrorCode": null,
-        })),
-        "provider.capabilities" => provider_capabilities(request.payload, provider_key),
+        "settings.ai" => {
+            let status = state
+                .secrets
+                .lock()
+                .map_err(|_| AppError::unexpected())?
+                .status();
+            let verified = state.probe.verified_evidence_id(&status)?.is_some();
+            Ok(json!({
+                "billingTarget": {"endpoint":DEEPSEEK_ENDPOINT,"model":DEEPSEEK_MODEL},
+                "provider":"deepseek","model":DEEPSEEK_MODEL,"promptVersion":PROMPT_VERSION,
+                "schemaVersion":CANDIDATE_SCHEMA_VERSION,"readiness":if verified {"ready"} else {"needs_probe"},
+                "secretMode":status.mode,"configured":status.configured,"settingsVersion":status.version,"ledgerId":ledger_id,
+            }))
+        }
+        "settings.status" | "settings.readStatus" => {
+            let status = state
+                .secrets
+                .lock()
+                .map_err(|_| AppError::unexpected())?
+                .status();
+            Ok(json!(status))
+        }
+        "settings.saveSecret" => {
+            validate_secret_input(request.payload)?;
+            let mut limiter = state
+                .secret_limiter
+                .lock()
+                .map_err(|_| AppError::unexpected())?;
+            limiter.consume("SECRET_RATE_LIMIT")?;
+            let mut secrets = state.secrets.lock().map_err(|_| AppError::unexpected())?;
+            Ok(json!(secrets.save(request.payload, mutation_id(&request)?)?))
+        }
+        "provider.capabilities" => provider_capabilities(state, request.payload, provider_key),
         "privacy.copy" => Ok(json!({ "copied": true, "version": PRIVACY_VERSION })),
         "window.closeReady" => {
             let ready = request.payload["ready"]
@@ -322,6 +413,7 @@ fn apply_appearance(state: &AppState, source: &Value) -> Result<Value, AppError>
 }
 
 fn provider_capabilities(
+    state: &AppState,
     payload: &Map<String, Value>,
     provider_key: &str,
 ) -> Result<Value, AppError> {
@@ -339,11 +431,258 @@ fn provider_capabilities(
                     .with_field(&format!("payload.{provider_key}"), "UNKNOWN_PROVIDER"))
             }
         };
+    let evidence_id = if provider == "deepseek" {
+        let status = state
+            .secrets
+            .lock()
+            .map_err(|_| AppError::unexpected())?
+            .status();
+        state.probe.verified_evidence_id(&status)?
+    } else {
+        None
+    };
+    let structured_output_status = if evidence_id.is_some() {
+        "verified"
+    } else {
+        structured_output_status
+    };
     Ok(json!({
         "providerId": provider, "adapterVersion": adapter_version, "supportsImage": true,
         "structuredOutputStatus": structured_output_status, "trainingSubmitSupported": false,
-        "model": model, "probeEvidenceId": null,
+        "model": model, "probeEvidenceId": evidence_id,
     }))
+}
+
+fn mutation_rule(required_keys: &'static [&'static str]) -> ChannelRule {
+    ChannelRule {
+        require_mutation_id: true,
+        ..rule(false, required_keys)
+    }
+}
+
+fn mutation_id<'a>(request: &ValidatedRequest<'a>) -> Result<&'a str, AppError> {
+    request.mutation_id.ok_or_else(AppError::unexpected)
+}
+
+fn validate_secret_input(payload: &Map<String, Value>) -> Result<(), AppError> {
+    let mut issues = Vec::new();
+    let mut issue = |key, code: &str| {
+        issues.push(FieldIssue {
+            path: format!("payload.{key}"),
+            code: code.into(),
+        })
+    };
+    if safe_integer(&payload["expectedVersion"], 0, MAX_SAFE_INTEGER).is_none() {
+        issue("expectedVersion", "EXPECTED_VERSION");
+    }
+    match payload["action"].as_str() {
+        Some("remove") => {
+            for key in ["secret", "persistence"] {
+                if payload.contains_key(key) {
+                    issue(key, "NOT_ALLOWED_ON_REMOVE");
+                }
+            }
+        }
+        Some("save") => {
+            if let Some(secret) = payload.get("secret").and_then(Value::as_str) {
+                if !(1..=512).contains(&secret.encode_utf16().count()) {
+                    issue("secret", "SECRET_LENGTH");
+                }
+                if !secret.bytes().all(|byte| (0x21..=0x7e).contains(&byte)) {
+                    issue("secret", "CONTROL_CHARACTER");
+                }
+            } else {
+                issue("secret", "EXPECTED_STRING");
+            }
+            if !matches!(
+                payload.get("persistence").and_then(Value::as_str),
+                Some("encrypted" | "session")
+            ) {
+                issue("persistence", "EXPECTED_ENCRYPTED_OR_SESSION");
+            }
+        }
+        _ => issue("action", "EXPECTED_SAVE_OR_REMOVE"),
+    }
+    if issues.is_empty() {
+        return Ok(());
+    }
+    let mut error = AppError::new("FIELD_INVALID");
+    for issue in issues {
+        error = error.with_field(&issue.path, &issue.code);
+    }
+    Err(error)
+}
+
+fn image_rule(channel: &str) -> Option<ChannelRule> {
+    Some(match channel {
+        "image.select" => rule(false, &[]),
+        "image.drop" => rule(false, &["paths"]),
+        "image.import" => mutation_rule(&["selectionTokens", "retention"]),
+        "image.prepare" => mutation_rule(&[
+            "imageAssetId",
+            "expectedVersion",
+            "crop",
+            "masks",
+            "retainOriginal",
+        ]),
+        "image.resource" => rule(false, &["imageAssetId", "variant"]),
+        "image.delete" => mutation_rule(&["imageAssetId", "expectedVersion", "confirmed"]),
+        _ => return None,
+    })
+}
+
+fn validate_image_input(channel: &str, input: &Map<String, Value>) -> Result<(), AppError> {
+    let uuid = |key: &str| {
+        input
+            .get(key)
+            .and_then(Value::as_str)
+            .is_some_and(is_uuid_v4)
+    };
+    let version = || safe_integer(&input["expectedVersion"], 1, i64::from(i32::MAX) - 1).is_some();
+    let valid = match channel {
+        "image.select" => true,
+        "image.drop" => input["paths"].as_array().is_some_and(|paths| {
+            (1..=20).contains(&paths.len())
+                && paths.iter().all(|p| {
+                    p.as_str()
+                        .is_some_and(|p| p.encode_utf16().count() <= 32767 && !p.contains('\0'))
+                })
+        }),
+        "image.import" => input["selectionTokens"].as_array().is_some_and(|tokens| {
+            let mut seen = HashSet::new();
+            (1..=20).contains(&tokens.len())
+                && tokens.iter().all(|token| {
+                    token
+                        .as_str()
+                        .is_some_and(|token| is_uuid_v4(token) && seen.insert(token))
+                })
+                && matches!(
+                    input["retention"].as_str(),
+                    Some("keep_original" | "prepared_only")
+                )
+        }),
+        "image.prepare" => {
+            uuid("imageAssetId")
+                && version()
+                && (input["crop"].is_null() || valid_rect(&input["crop"]))
+                && input["masks"]
+                    .as_array()
+                    .is_some_and(|masks| masks.len() <= 50 && masks.iter().all(valid_rect))
+                && input["retainOriginal"].is_boolean()
+        }
+        "image.resource" => {
+            uuid("imageAssetId")
+                && matches!(input["variant"].as_str(), Some("original" | "prepared"))
+        }
+        "image.delete" => uuid("imageAssetId") && version() && input["confirmed"] == true,
+        _ => false,
+    };
+    if valid {
+        Ok(())
+    } else {
+        Err(AppError::new("FIELD_INVALID").with_field("payload", "INVALID_IMPORT_INPUT"))
+    }
+}
+
+fn dispatch_image(
+    state: &AppState,
+    ledger: &mut LedgerStore,
+    channel: &str,
+    request: &ValidatedRequest<'_>,
+) -> Result<Value, AppError> {
+    let epoch = request.data_epoch.ok_or_else(AppError::unexpected)?;
+    if ledger.epoch() != epoch {
+        return Err(AppError::new("STALE_EPOCH"));
+    }
+    let mut images = state.images.lock().map_err(|_| AppError::unexpected())?;
+    let input = json!(request.payload);
+    match channel {
+        "image.drop" => {
+            let paths: Vec<_> = input["paths"]
+                .as_array()
+                .ok_or_else(AppError::unexpected)?
+                .iter()
+                .map(|path| {
+                    path.as_str()
+                        .map(PathBuf::from)
+                        .ok_or_else(AppError::unexpected)
+                })
+                .collect::<Result<_, _>>()?;
+            images.select_drop(ledger, &paths, epoch)
+        }
+        "image.import" => images.import(ledger, &input, mutation_id(request)?),
+        "image.prepare" => images.prepare(ledger, &input, mutation_id(request)?),
+        "image.resource" => images.resource(ledger, &input),
+        "image.delete" => images.delete(ledger, &input, mutation_id(request)?),
+        _ => Err(AppError::unexpected()),
+    }
+}
+
+fn pick_images() -> Vec<PathBuf> {
+    #[cfg(test)]
+    {
+        Vec::new()
+    }
+    #[cfg(not(test))]
+    {
+        rfd::FileDialog::new()
+            .add_filter("PNG / JPEG / WebP", &["png", "jpg", "jpeg", "webp"])
+            .pick_files()
+            .unwrap_or_default()
+    }
+}
+
+fn dispatch_long_running(
+    state: &AppState,
+    channel: &str,
+    raw: &Value,
+    epoch: Option<&str>,
+) -> Result<Value, AppError> {
+    if channel == "provider.probe" {
+        let request = validate_request(
+            &mutation_rule(&["fixtureId", "uploadConsent", "possibleChargeAccepted"]),
+            raw,
+            epoch,
+        )?;
+        if request.payload["fixtureId"] != FIXTURE_ID
+            || request.payload["uploadConsent"] != true
+            || request.payload["possibleChargeAccepted"] != true
+        {
+            return Err(
+                AppError::new("FIELD_INVALID").with_field("payload", "PROBE_CONSENT_REQUIRED")
+            );
+        }
+        return state.probe.run(mutation_id(&request)?, &state.secrets);
+    }
+
+    let request = validate_request(&rule(false, &[]), raw, epoch)?;
+    let epoch = request.data_epoch.ok_or_else(AppError::unexpected)?;
+    {
+        let mut guard = state.ledger.lock().map_err(|_| AppError::unexpected())?;
+        let ledger = state.require_ledger(&mut guard)?;
+        ledger.assert_writable()?;
+        if ledger.epoch() != epoch {
+            return Err(AppError::new("STALE_EPOCH"));
+        }
+    }
+    let picker = state
+        .picker
+        .try_lock()
+        .map_err(|_| AppError::new("STATE_CONFLICT"))?;
+    let paths = picker();
+    let mut guard = state.ledger.lock().map_err(|_| AppError::unexpected())?;
+    let ledger = state.require_ledger(&mut guard)?;
+    if ledger.epoch() != epoch {
+        return Err(AppError::new("STALE_EPOCH"));
+    }
+    if paths.is_empty() {
+        return Ok(json!({"tokens":[]}));
+    }
+    state
+        .images
+        .lock()
+        .map_err(|_| AppError::unexpected())?
+        .select_paths(ledger, &paths, SelectionSource::Selection, epoch)
 }
 
 #[cfg(test)]
@@ -796,7 +1135,7 @@ mod tests {
             assert_eq!(
                 call(&state, channel, Value::Null, json!({}))["data"],
                 json!({
-                    "configured": false, "mode": "absent", "encryptionAvailable": true,
+                    "configured": false, "mode": "absent", "encryptionAvailable": crate::secrets::SecretEncryption::is_encryption_available(&DpapiEncryption),
                     "version": 0, "lastErrorCode": null,
                 })
             );
@@ -934,5 +1273,256 @@ mod tests {
             json!({"reason": "UNEXPECTED_FAILURE"})
         );
         assert!(!result.to_string().contains("PRIVATE"));
+    }
+
+    fn mutation(state: &AppState, channel: &str, epoch: &Value, input: Value, id: &str) -> Value {
+        let mut request = request(epoch.clone(), input);
+        request["mutationId"] = json!(id);
+        dispatch_ipc(state, "main", channel, request)
+    }
+
+    fn test_state(dir: &TestDir) -> AppState {
+        use crate::candidate_schema::tests::fixture_candidate;
+        use crate::provider_transport::tests::{response, MockHttp};
+        use crate::secrets::tests::MockEncryption;
+        let storage = StorageLayout::at(dir.0.clone());
+        let mut state = AppState::from_layout(Some(storage.clone()));
+        state.secrets = Mutex::new(SecretStore::new(
+            Some(&storage.secrets),
+            Box::new(MockEncryption(true)),
+        ));
+        state.probe = ProbeService::new(
+            Some(storage.logs),
+            Box::new(MockHttp(
+                200,
+                None,
+                response("deepseek-flash", fixture_candidate()),
+            )),
+        );
+        state
+    }
+
+    #[test]
+    fn migrated_channels_reject_extra_keys_and_require_mutation_and_epoch() {
+        let dir = TestDir::new();
+        let state = test_state(&dir);
+        let epoch = epoch(&state);
+        let id = Uuid::new_v4().to_string();
+        for (channel, payload, mutating) in [
+            (
+                "settings.saveSecret",
+                json!({"action":"remove","expectedVersion":0}),
+                true,
+            ),
+            (
+                "provider.probe",
+                json!({"fixtureId":FIXTURE_ID,"uploadConsent":true,"possibleChargeAccepted":true}),
+                true,
+            ),
+            ("image.select", json!({}), false),
+            ("image.drop", json!({"paths":["relative.png"]}), false),
+            (
+                "image.import",
+                json!({"selectionTokens":[id],"retention":"keep_original"}),
+                true,
+            ),
+            (
+                "image.prepare",
+                json!({"imageAssetId":id,"expectedVersion":1,"crop":null,"masks":[],"retainOriginal":true}),
+                true,
+            ),
+            (
+                "image.resource",
+                json!({"imageAssetId":id,"variant":"original"}),
+                false,
+            ),
+            (
+                "image.delete",
+                json!({"imageAssetId":id,"expectedVersion":1,"confirmed":true}),
+                true,
+            ),
+        ] {
+            let mut bad = payload.clone();
+            bad["private-key"] = json!("private-value");
+            let response = mutation(&state, channel, &epoch, bad, &id);
+            assert_eq!(
+                response["error"]["fieldErrors"][0]["code"], "UNKNOWN_KEY",
+                "{channel}: {response}"
+            );
+            assert!(!response.to_string().contains("private-value"));
+            let null = mutation(&state, channel, &Value::Null, payload.clone(), &id);
+            assert_eq!(
+                null["error"]["fieldErrors"][0]["code"], "EPOCH_REQUIRED",
+                "{channel}: {null}"
+            );
+            if mutating {
+                let missing = call(&state, channel, epoch.clone(), payload);
+                assert_eq!(
+                    missing["error"]["fieldErrors"][0]["code"], "MUTATION_ID_REQUIRED",
+                    "{channel}: {missing}"
+                );
+            }
+        }
+        let invalid = mutation(
+            &state,
+            "image.import",
+            &epoch,
+            json!({"selectionTokens":[id,id],"retention":"keep_original"}),
+            &id,
+        );
+        assert_eq!(
+            invalid["error"]["fieldErrors"][0]["code"],
+            "INVALID_IMPORT_INPUT"
+        );
+        let invalid = mutation(
+            &state,
+            "provider.probe",
+            &epoch,
+            json!({"fixtureId":FIXTURE_ID,"uploadConsent":false,"possibleChargeAccepted":true}),
+            &id,
+        );
+        assert_eq!(
+            invalid["error"]["fieldErrors"][0]["code"],
+            "PROBE_CONSENT_REQUIRED"
+        );
+    }
+
+    #[test]
+    fn secret_and_probe_routes_update_live_state_and_apply_sliding_limits() {
+        let dir = TestDir::new();
+        let state = test_state(&dir);
+        let epoch = epoch(&state);
+        let id = Uuid::new_v4().to_string();
+        let save = json!({"action":"save","expectedVersion":0,"persistence":"encrypted","secret":"test-private-key"});
+        for _ in 0..5 {
+            let saved = mutation(&state, "settings.saveSecret", &epoch, save.clone(), &id);
+            assert_eq!(
+                saved["data"],
+                json!({"configured":true,"mode":"encrypted","version":1})
+            );
+            assert!(!saved.to_string().contains("test-private-key"));
+        }
+        let limited = mutation(&state, "settings.saveSecret", &epoch, save, &id);
+        assert_eq!(limited["error"]["code"], "SECRET_RATE_LIMIT");
+        assert!(limited["error"]["retryAfterMs"]
+            .as_u64()
+            .is_some_and(|ms| (1..=60_000).contains(&ms)));
+        let status = call(&state, "settings.readStatus", epoch.clone(), json!({}));
+        assert_eq!(status["data"]["version"], 1);
+        let input =
+            json!({"fixtureId":FIXTURE_ID,"uploadConsent":true,"possibleChargeAccepted":true});
+        let mut last = Value::Null;
+        let mut last_id = String::new();
+        for _ in 0..6 {
+            last_id = Uuid::new_v4().to_string();
+            last = mutation(&state, "provider.probe", &epoch, input.clone(), &last_id);
+            assert_eq!(last["data"]["passed"], true, "{last}");
+        }
+        let replay = mutation(&state, "provider.probe", &epoch, input.clone(), &last_id);
+        assert_eq!(replay, last);
+        let limited = mutation(
+            &state,
+            "provider.probe",
+            &epoch,
+            input,
+            &Uuid::new_v4().to_string(),
+        );
+        assert_eq!(limited["error"]["code"], "PROVIDER_RATE_LIMIT");
+        assert!(limited["error"]["retryAfterMs"]
+            .as_u64()
+            .is_some_and(|ms| (1..=60_000).contains(&ms)));
+        let ai = call(&state, "settings.ai", epoch.clone(), json!({}));
+        assert_eq!(ai["data"]["readiness"], "ready");
+        assert_eq!(ai["data"]["secretMode"], "encrypted");
+        assert_eq!(ai["data"]["settingsVersion"], 1);
+        let cap = call(
+            &state,
+            "provider.capabilities",
+            epoch,
+            json!({"providerId":"deepseek"}),
+        );
+        assert_eq!(cap["data"]["structuredOutputStatus"], "verified");
+        assert_eq!(cap["data"]["probeEvidenceId"], last["data"]["id"]);
+    }
+
+    #[test]
+    fn image_routes_gate_drop_paths_and_serve_only_issued_png_resources() {
+        let dir = TestDir::new();
+        let path = dir.0.join("probe.png");
+        std::fs::write(&path, crate::probe::FIXTURE).unwrap();
+        let state = test_state(&dir);
+        let epoch = epoch(&state);
+        assert_eq!(
+            call(&state, "image.select", epoch.clone(), json!({}))["data"],
+            json!({"tokens":[]})
+        );
+        let picked = path.clone();
+        *state.picker.lock().unwrap() = Box::new(move || vec![picked.clone()]);
+        let selection = call(&state, "image.select", epoch.clone(), json!({}));
+        assert_eq!(selection["data"]["tokens"].as_array().unwrap().len(), 1);
+        let drop_input = json!({"paths":[path]});
+        let denied = call(&state, "image.drop", epoch.clone(), drop_input.clone());
+        assert_eq!(denied["error"]["code"], "PERMISSION_DENIED");
+        state.authorize_image_drop(&[path]);
+        let dropped = call(&state, "image.drop", epoch.clone(), drop_input.clone());
+        assert_eq!(dropped["data"]["tokens"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            call(&state, "image.drop", epoch.clone(), drop_input)["error"]["code"],
+            "PERMISSION_DENIED"
+        );
+        let new_id = || Uuid::new_v4().to_string();
+        let imported = mutation(
+            &state,
+            "image.import",
+            &epoch,
+            json!({"selectionTokens":dropped["data"]["tokens"],
+            "retention":"keep_original"}),
+            &new_id(),
+        );
+        let original = &imported["data"]["results"][0]["asset"];
+        assert_eq!(original["source"], "drop", "{imported}");
+        let prepared = mutation(
+            &state,
+            "image.prepare",
+            &epoch,
+            json!({"imageAssetId":original["id"],"expectedVersion":1,
+            "crop":null,"masks":[],"retainOriginal":true}),
+            &new_id(),
+        );
+        assert_eq!(prepared["data"]["source"], "prepared", "{prepared}");
+        let id = &prepared["data"]["id"];
+        let resource = call(
+            &state,
+            "image.resource",
+            epoch.clone(),
+            json!({"imageAssetId":id,"variant":"prepared"}),
+        );
+        let uri = resource["data"]["url"].as_str().unwrap();
+        let request = tauri::http::Request::builder()
+            .uri(uri)
+            .body(Vec::new())
+            .unwrap();
+        let preview = crate::preview_response(&state, "main", &request);
+        assert_eq!(preview.status(), 200);
+        assert_eq!(preview.headers()["content-type"], "image/png");
+        assert_eq!(preview.headers()["cache-control"], "no-store");
+        assert_eq!(preview.headers()["x-content-type-options"], "nosniff");
+        assert!(preview.body().starts_with(b"\x89PNG"));
+        assert_eq!(
+            crate::preview_response(&state, "other", &request).status(),
+            404
+        );
+        let deleted = mutation(
+            &state,
+            "image.delete",
+            &epoch,
+            json!({"imageAssetId":id,"expectedVersion":1,"confirmed":true}),
+            &new_id(),
+        );
+        assert_eq!(deleted["data"]["deleted"], true);
+        assert_eq!(
+            crate::preview_response(&state, "main", &request).status(),
+            404
+        );
     }
 }

@@ -25,7 +25,7 @@ pub(crate) fn now_iso() -> String {
     iso_utc(now_millis())
 }
 
-fn iso_utc(millis: i64) -> String {
+pub(crate) fn iso_utc(millis: i64) -> String {
     let seconds = millis.div_euclid(1_000);
     let day_seconds = seconds.rem_euclid(86_400);
     let date = civil_date(seconds.div_euclid(86_400));

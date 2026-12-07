@@ -1,15 +1,25 @@
 pub mod appearance;
+mod candidate_schema;
 mod db;
 pub mod envelope;
+mod images;
 mod ledger;
 pub mod paths;
 pub mod privacy;
+mod probe;
+mod provider_transport;
+mod rate_limit;
 pub mod router;
+mod secrets;
 
 use appearance::ThemeSource;
 use router::{dispatch_ipc_with_foreground, AppState};
 use serde_json::Value;
-use tauri::{Manager, Theme, WebviewWindow, WebviewWindowBuilder, Window, WindowEvent};
+use tauri::http::{Method, Request, Response, Uri};
+use tauri::{
+    DragDropEvent, Manager, Theme, WebviewEvent, WebviewWindow, WebviewWindowBuilder, Window,
+    WindowEvent,
+};
 
 fn is_foreground(window: &Window) -> bool {
     matches!(window.is_focused(), Ok(true))
@@ -18,12 +28,27 @@ fn is_foreground(window: &Window) -> bool {
 }
 
 #[tauri::command]
-fn bookkeep_ipc(
-    window: WebviewWindow,
-    state: tauri::State<'_, AppState>,
-    channel: String,
-    request: Value,
-) -> Value {
+async fn bookkeep_ipc(window: WebviewWindow, channel: String, request: Value) -> Value {
+    if channel == "provider.probe" || channel.starts_with("image.") {
+        let app = window.app_handle().clone();
+        let label = window.label().to_owned();
+        let request_id = envelope::extract_request_id(&request);
+        return tauri::async_runtime::spawn_blocking(move || {
+            router::dispatch_ipc(&app.state::<AppState>(), &label, &channel, request)
+        })
+        .await
+        .unwrap_or_else(|_| {
+            envelope::build_error_envelope(
+                envelope::EnvelopeBase {
+                    request_id,
+                    data_epoch: None,
+                    data_revision: 0,
+                },
+                envelope::AppError::unexpected().to_payload(),
+            )
+        });
+    }
+    let state = window.state::<AppState>();
     let foreground = if window.label() == "main"
         && matches!(
             channel.as_str(),
@@ -61,6 +86,48 @@ pub fn is_allowed_navigation_url(url: &str, is_dev: bool) -> bool {
         })
 }
 
+fn preview_token<'a>(method: &Method, uri: &'a Uri) -> Option<&'a str> {
+    if method != Method::GET || uri.query().is_some() {
+        return None;
+    }
+    let authority = uri.authority()?.as_str();
+    match uri.scheme_str() {
+        Some("bookkeep") if authority == "localhost" => {}
+        Some("http" | "https") if authority == "bookkeep.localhost" => {}
+        _ => return None,
+    }
+    uri.path()
+        .strip_prefix("/image/")
+        .filter(|token| envelope::is_uuid_v4(token))
+}
+
+fn preview_response(
+    state: &AppState,
+    label: &str,
+    request: &Request<Vec<u8>>,
+) -> Response<Vec<u8>> {
+    if label == "main" {
+        if let Some(bytes) = preview_token(request.method(), request.uri())
+            .and_then(|token| state.read_image_resource(token).ok())
+        {
+            return Response::builder()
+                .status(200)
+                .header("content-type", "image/png")
+                .header("cache-control", "no-store")
+                .header("x-content-type-options", "nosniff")
+                .body(bytes)
+                .expect("static headers");
+        }
+    }
+    Response::builder()
+        .status(404)
+        .header("content-type", "text/plain")
+        .header("cache-control", "no-store")
+        .header("x-content-type-options", "nosniff")
+        .body(b"Not Found".to_vec())
+        .expect("static headers")
+}
+
 pub fn run() {
     let state = AppState::from_env();
     if state.layout.is_none() {
@@ -70,6 +137,17 @@ pub fn run() {
 
     let result = tauri::Builder::default()
         .manage(state)
+        .register_uri_scheme_protocol("bookkeep", |context, request| {
+            let state = context.app_handle().state::<AppState>();
+            preview_response(&state, context.webview_label(), &request)
+        })
+        .on_webview_event(|webview, event| {
+            if webview.label() == "main" {
+                if let WebviewEvent::DragDrop(DragDropEvent::Drop { paths, .. }) = event {
+                    webview.state::<AppState>().authorize_image_drop(paths);
+                }
+            }
+        })
         .invoke_handler(tauri::generate_handler![bookkeep_ipc])
         .on_window_event(|window, event| {
             if window.label() == "main" {
@@ -112,6 +190,29 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn image_protocol_requires_known_authority_get_and_a_bare_uuid() {
+        let token = "2ba34832-a88d-487a-9f74-30a754ef6fd9";
+        for origin in [
+            "bookkeep://localhost",
+            "http://bookkeep.localhost",
+            "https://bookkeep.localhost",
+        ] {
+            let uri = format!("{origin}/image/{token}").parse().unwrap();
+            assert_eq!(preview_token(&Method::GET, &uri), Some(token));
+            assert!(preview_token(&Method::POST, &uri).is_none());
+        }
+        for url in [
+            format!("http://example.invalid/image/{token}"),
+            format!("bookkeep://localhost:1/image/{token}"),
+            format!("bookkeep://localhost/image/{token}?x=1"),
+            format!("bookkeep://localhost/image/{token}/extra"),
+            "bookkeep://localhost/image/%2e%2e".to_owned(),
+        ] {
+            assert!(preview_token(&Method::GET, &url.parse().unwrap()).is_none());
+        }
+    }
 
     #[test]
     fn navigation_only_allows_local_origins() {
