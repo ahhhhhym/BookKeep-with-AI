@@ -3,7 +3,7 @@ import {Notice,PageHeader,Panel,Spinner} from '../components/ui';
 import {Modal} from '../components/Modal';
 import {ImagePreview} from '../components/ImagePreview';
 import {ImageEditor} from '../components/ImageEditor';
-import {call} from '../lib/bridge';
+import {call,getBridge} from '../lib/bridge';
 import {describeError} from '../lib/messages';
 import {newImageSession,editImage,beginImageSave,finishImageSave,failImageSave,discardImage,type ImageEditSession} from '../lib/image-edit-session';
 import type {NavId} from '../../shared/nav';
@@ -26,6 +26,11 @@ export function ImportPage({onError,registerGuard,provider,onProviderChange,onNa
  const dirty=()=>current.current.sessions.some(s=>s.dirty||s.saving||s.failed);
  const guard=(next:()=>void)=>{if(pending.current||saving.current||current.current.busy)return;if(dirty()){pending.current=next;setLeaving(true);}else next();};
  useEffect(()=>{registerGuard(guard);return()=>registerGuard(null);},[registerGuard]);
+ useEffect(()=>getBridge()?.image.onNativeDrop?.(event=>{
+  setDragging(event.kind==='enter');
+  const files=event.files;
+  if(event.kind==='drop'&&files)guard(()=>void choose(files));
+ }),[]);
  useEffect(()=>{const f=(e:BeforeUnloadEvent)=>{if(dirty()||saving.current){e.preventDefault();e.returnValue='';}};window.addEventListener('beforeunload',f);return()=>window.removeEventListener('beforeunload',f);},[]);
  useEffect(()=>{const cancel=()=>{pending.current=null;setLeaving(false);};window.addEventListener('bookkeep:close-cancelled',cancel);return()=>window.removeEventListener('bookkeep:close-cancelled',cancel);},[]);
  const replace=(id:string,s:ImageEditSession)=>{setSessions(old=>old.map(v=>v.asset.id===id?s:v));};
@@ -39,7 +44,7 @@ export function ImportPage({onError,registerGuard,provider,onProviderChange,onNa
   }catch(e){if(live.current){replace(s.asset.id,failImageSave(attempt));fail(e);}return false;}
   finally{saving.current=false;if(live.current)setBusy(false);}
  }
- async function choose(files?:File[]){if(current.current.busy)return;setBusy(true);setError('');invalidate();try{
+ async function choose(files?:readonly unknown[]){if(current.current.busy)return;setBusy(true);setError('');invalidate();try{
   const selection=await call(a=>files?a.image.drop(files):a.image.select());if(!selection.tokens.length)return;
   const result=await call(a=>a.image.import({selectionTokens:selection.tokens,retention:'keep_original'}));
   const assets=result.results.flatMap(r=>r.asset?[r.asset]:[]);

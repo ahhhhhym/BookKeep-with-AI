@@ -67,8 +67,9 @@ export interface BookKeepApi {
   };
   readonly image: {
     select(): Promise<ApiResult<Selection>>;
-    /** Actual File objects only; strings and arbitrary paths are rejected in isolated preload. */
+    /** Accepts files issued by the desktop shell. */
     drop(files: readonly unknown[]): Promise<ApiResult<Selection>>;
+    onNativeDrop?(listener: (event: {kind: 'enter' | 'leave' | 'drop'; files?: readonly unknown[]}) => void): () => void;
     import(input: ImportInput, options?: MutationOptions): Promise<ApiResult<ImportResult>>;
     prepare(input: PrepareInput, options?: MutationOptions): Promise<ApiResult<Asset>>;
     resource(input: ResourceInput): Promise<ApiResult<Resource>>;

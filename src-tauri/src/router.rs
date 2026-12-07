@@ -1,4 +1,5 @@
 use crate::appearance::{load_appearance, save_appearance, ThemeSource};
+use crate::desktop::{CloseHandshake, CloseRequest, DesktopServices, NativeClose, BILLING_DOCS};
 use crate::envelope::{
     build_error_envelope, build_ok_envelope, extract_request_id, is_uuid_v4, safe_integer,
     validate_request, AppError, ChannelRule, EnvelopeBase, FieldIssue, ValidatedRequest,
@@ -12,12 +13,13 @@ use crate::ledger::{
     store::LedgerStore,
     validation as ledger_validation,
 };
+use crate::maintenance::{self, BackupPicker, Maintenance, SavePicker};
 use crate::paths::{resolve_storage_layout, StorageLayout};
-use crate::privacy::PRIVACY_VERSION;
+use crate::privacy::{privacy_text, PRIVACY_VERSION};
 use crate::probe::{ProbeService, FIXTURE_ID};
 use crate::provider_transport::ReqwestTransport;
 use crate::rate_limit::{RateLimiter, SECRET_SUBMIT_RATE_LIMIT};
-use crate::recognition::{self, RecognitionService, IMPORT_PROMPT, JOB_STATES, NOTICE_VERSION};
+use crate::recognition::{self, RecognitionService, TokenCodec, IMPORT_PROMPT, JOB_STATES, NOTICE_VERSION};
 use crate::review::{
     ReviewActivityService, ReviewService, ACTIVITY_EVENTS, EDITABLE_FIELDS, REVIEW_STATES,
 };
@@ -26,7 +28,7 @@ use serde_json::{json, Map, Value};
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::{
-    atomic::{AtomicBool, AtomicI64, Ordering},
+    atomic::{AtomicI64, Ordering},
     Arc, Mutex,
 };
 use uuid::Uuid;
@@ -38,7 +40,8 @@ pub struct AppState {
     ledger: Arc<Mutex<Option<LedgerStore>>>,
     ledger_startup_error: Option<AppError>,
     pub(crate) appearance: Mutex<ThemeSource>,
-    close_ready: AtomicBool,
+    pub(crate) close: Mutex<CloseHandshake>,
+    pub(crate) desktop: Mutex<DesktopServices>,
     foreground_clock: Mutex<ForegroundClock>,
     secrets: Arc<Mutex<SecretStore>>,
     recognition: Arc<RecognitionService>,
@@ -49,6 +52,11 @@ pub struct AppState {
     probe: ProbeService,
     images: Mutex<ImageService>,
     picker: Mutex<Box<dyn Fn() -> Vec<PathBuf> + Send>>,
+    maintenance: Mutex<Maintenance>,
+    artifact_picker: Mutex<SavePicker>,
+    backup_picker: Mutex<BackupPicker>,
+    backup_codec: TokenCodec,
+    close_cancelled: Mutex<Option<CloseRequest>>,
 }
 
 impl AppState {
@@ -89,19 +97,60 @@ impl AppState {
             probe: ProbeService::new(logs, Box::new(ReqwestTransport)),
             images: Mutex::new(images),
             picker: Mutex::new(Box::new(pick_images)),
+            maintenance: Mutex::new(Maintenance::default()),
+            artifact_picker: Mutex::new(Box::new(maintenance::pick_save)),
+            backup_picker: Mutex::new(Box::new(maintenance::pick_backup)),
+            backup_codec: TokenCodec::default(),
+            close_cancelled: Mutex::new(None),
             layout,
             data_epoch: Mutex::new(epoch),
             data_revision: AtomicI64::new(revision),
             ledger: Arc::new(Mutex::new(ledger)),
             ledger_startup_error,
             appearance: Mutex::new(appearance.unwrap_or_default()),
-            close_ready: AtomicBool::new(false),
+            close: Mutex::new(CloseHandshake::default()),
+            desktop: Mutex::new(DesktopServices::default()),
             foreground_clock: Mutex::new(ForegroundClock::default()),
         }
     }
 
     pub fn from_env() -> Self {
         Self::from_layout(resolve_storage_layout().ok())
+    }
+
+    pub(crate) fn request_native_close(&self) -> NativeClose {
+        let Ok(epoch) = self.data_epoch.lock() else {
+            return NativeClose::Prevent(None);
+        };
+        match (epoch.as_deref(), self.close.lock()) {
+            (Some(epoch), Ok(mut close)) => close.request(epoch),
+            _ => NativeClose::Prevent(None),
+        }
+    }
+
+    pub(crate) fn take_cancelled_close(&self) -> Option<CloseRequest> {
+        self.close_cancelled.lock().ok()?.take()
+    }
+
+    fn post_restore(&self, ledger: &mut LedgerStore) {
+        if let Ok(mut epoch) = self.data_epoch.lock() {
+            *epoch = Some(ledger.epoch().to_owned());
+            if let Ok(mut close) = self.close.lock() {
+                let cancelled = close.reset();
+                if let (Some(request), Ok(mut output)) = (cancelled, self.close_cancelled.lock()) {
+                    *output = Some(request);
+                }
+            }
+        }
+        if let Ok(mut images) = self.images.lock() {
+            *images = ImageService::default();
+            images.startup(ledger);
+        }
+        if let Ok(mut maintenance) = self.maintenance.lock() {
+            maintenance.sync(ledger);
+        }
+        self.recognition.cancel_generation();
+        let _ = RecognitionService::recover(ledger);
     }
 
     pub(crate) fn authorize_image_drop(&self, paths: &[PathBuf]) {
@@ -163,19 +212,9 @@ const fn rule(allow_null_epoch: bool, required_keys: &'static [&'static str]) ->
 
 // Echo only names already published by the shared TypeScript IPC contract.
 const UNMIGRATED_CHANNELS: &[&str] = &[
-    "artifact.save",
-    "backup.artifact",
-    "backup.create",
-    "backup.import",
-    "backup.list",
-    "backup.restore",
-    "backup.restoreStatus",
-    "backup.select",
     "dataset.command",
     "dataset.read",
     "dataset.save",
-    "transaction.exportCsv",
-    "window.openBillingDocs",
 ];
 
 fn not_implemented(channel: &str) -> AppError {
@@ -227,9 +266,12 @@ pub(crate) fn dispatch_ipc_with_foreground(
     base.data_epoch = epoch.clone();
     drop(epoch);
     // Native picker and HTTPS may block, so neither runs while holding the ledger mutex.
-    if matches!(channel, "provider.probe" | "image.select") {
-        let result =
-            dispatch_long_running(state, channel, &raw_request, base.data_epoch.as_deref());
+    if matches!(channel, "provider.probe" | "image.select" | "artifact.save" | "backup.select") {
+        let result = match channel {
+            "artifact.save" => dispatch_artifact_save(state, &raw_request, base.data_epoch.as_deref()),
+            "backup.select" => dispatch_backup_select(state, &raw_request, base.data_epoch.as_deref()),
+            _ => dispatch_long_running(state, channel, &raw_request, base.data_epoch.as_deref()),
+        };
         if let Ok(ledger) = state.ledger.lock() {
             if let Some(revision) = ledger.as_ref().and_then(|ledger| ledger.revision().ok()) {
                 state.data_revision.store(revision, Ordering::SeqCst);
@@ -244,10 +286,47 @@ pub(crate) fn dispatch_ipc_with_foreground(
     let Ok(mut ledger) = state.ledger.lock() else {
         return build_error_envelope(base, AppError::unexpected().to_payload());
     };
+    if let Some(ledger) = ledger.as_ref() {
+        base.data_epoch = Some(ledger.epoch().to_owned());
+    }
     let statistics_rule = statistics::channel_rule(channel);
     let achievement_rule = achievements::channel_rule(channel);
     let ledger_rule = ledger_validation::channel_rule(channel);
-    let result = if let Some(spec) = statistics_rule.or(achievement_rule).or(ledger_rule) {
+    let result = if let Some(spec) = crate::backup::channel_rule(channel, &raw_request["payload"]) {
+        (|| {
+            let request = validate_request(&spec, &raw_request, base.data_epoch.as_deref())?;
+            let layout = state.layout.as_ref().ok_or_else(|| AppError::new("STORAGE_UNAVAILABLE"))?;
+            let ledger = state.require_ledger(&mut ledger)?;
+            let result = crate::backup::dispatch(layout, ledger, &state.backup_codec, channel, &request);
+            if Some(ledger.epoch()) != base.data_epoch.as_deref() {
+                state.post_restore(ledger);
+                base.data_epoch = Some(ledger.epoch().to_owned());
+            }
+            result
+        })()
+    } else if matches!(channel, "transaction.exportCsv" | "backup.artifact" | "backup.import") {
+        (|| {
+            let spec = match channel {
+                "transaction.exportCsv" => mutation_rule(&["filter", "snapshotRevision"]),
+                "backup.artifact" => rule(false, &["backupId"]),
+                _ => mutation_rule(&["selectionToken","containsPrivateDataAcknowledged"]),
+            };
+            let request = validate_request(&spec, &raw_request, base.data_epoch.as_deref())?;
+            let ledger = state.require_ledger(&mut ledger)?;
+            let layout = state.layout.as_ref().ok_or_else(|| AppError::new("STORAGE_UNAVAILABLE"))?;
+            let mut maintenance = state.maintenance.lock().map_err(|_| AppError::unexpected())?;
+            let payload = request.payload;
+            let id = |key: &str| payload[key].as_str().filter(|id| is_uuid_v4(id)).ok_or_else(invalid_maintenance_input);
+            match channel {
+                "transaction.exportCsv" if maintenance::validates_csv(payload) => maintenance.csv(ledger, payload, mutation_id(&request)?),
+                "backup.artifact" => maintenance.backup_artifact(layout, ledger, id("backupId")?),
+                "backup.import" if payload["containsPrivateDataAcknowledged"] == true => {
+                    maintenance.import_backup(layout, ledger, id("selectionToken")?, mutation_id(&request)?)
+                }
+                _ => Err(invalid_maintenance_input()),
+            }
+        })()
+    } else if let Some(spec) = statistics_rule.or(achievement_rule).or(ledger_rule) {
         (|| {
             let request = validate_request(&spec, &raw_request, base.data_epoch.as_deref())?;
             if statistics_rule.is_some() {
@@ -350,7 +429,7 @@ fn dispatch(
             ..mutation_rule(&["action", "expectedVersion"])
         },
         "appearance.apply" => rule(false, &["source"]),
-        "privacy.copy" => rule(false, &[]),
+        "privacy.copy" | "window.openBillingDocs" => rule(false, &[]),
         "window.closeReady" => rule(false, &["ready"]),
         "window.resolveClose" => rule(false, &["requestId", "decision"]),
         _ => return Err(not_implemented(channel)),
@@ -399,12 +478,21 @@ fn dispatch(
             Ok(json!(secrets.save(request.payload, mutation_id(&request)?)?))
         }
         "provider.capabilities" => provider_capabilities(state, request.payload, provider_key),
-        "privacy.copy" => Ok(json!({ "copied": true, "version": PRIVACY_VERSION })),
+        "privacy.copy" => {
+            let desktop = state.desktop.lock().map_err(|_| AppError::unexpected())?;
+            (desktop.copy)(&privacy_text())?;
+            Ok(json!({ "copied": true, "version": PRIVACY_VERSION }))
+        }
+        "window.openBillingDocs" => {
+            let desktop = state.desktop.lock().map_err(|_| AppError::unexpected())?;
+            (desktop.open)(BILLING_DOCS)?;
+            Ok(Value::Null)
+        }
         "window.closeReady" => {
             let ready = request.payload["ready"]
                 .as_bool()
                 .ok_or_else(invalid_window_input)?;
-            state.close_ready.store(ready, Ordering::SeqCst);
+            state.close.lock().map_err(|_| AppError::unexpected())?.set_ready(ready);
             Ok(Value::Null)
         }
         "window.resolveClose" => {
@@ -414,7 +502,12 @@ fn dispatch(
             {
                 return Err(invalid_window_input());
             }
-            Err(AppError::new("STATE_CONFLICT"))
+            state.close.lock().map_err(|_| AppError::unexpected())?.resolve(
+                request_id.unwrap(),
+                epoch.ok_or_else(|| AppError::new("STATE_CONFLICT"))?,
+                decision == Some("allow"),
+            )?;
+            Ok(Value::Null)
         }
         _ => Err(AppError::unexpected()),
     }
@@ -422,6 +515,59 @@ fn dispatch(
 
 fn invalid_window_input() -> AppError {
     AppError::new("FIELD_INVALID").with_field("payload", "INVALID_WINDOW_INPUT")
+}
+
+fn invalid_maintenance_input() -> AppError {
+    AppError::new("FIELD_INVALID").with_field("payload", "INVALID_MAINTENANCE_INPUT")
+}
+
+fn dispatch_artifact_save(state: &AppState, raw: &Value, epoch: Option<&str>) -> Result<Value, AppError> {
+    let request = validate_request(&mutation_rule(&["artifactId"]), raw, epoch)?;
+    if !maintenance::validates_artifact(request.payload) {
+        return Err(invalid_maintenance_input());
+    }
+    let artifact_id = request.payload["artifactId"].as_str().unwrap();
+    let id = mutation_id(&request)?;
+    let picker = state.artifact_picker.lock().map_err(|_| AppError::unexpected())?;
+    let name = {
+        let mut ledger = state.ledger.lock().map_err(|_| AppError::unexpected())?;
+        let ledger = state.require_ledger(&mut ledger)?;
+        if Some(ledger.epoch()) != epoch {
+            return Err(AppError::new("STALE_EPOCH"));
+        }
+        let (replay, name) = state.maintenance.lock().map_err(|_| AppError::unexpected())?
+            .save_info(ledger, artifact_id, id)?;
+        if let Some(replay) = replay {
+            return Ok(replay);
+        }
+        name
+    };
+    let chosen = picker(&name);
+    let mut ledger = state.ledger.lock().map_err(|_| AppError::unexpected())?;
+    let ledger = state.require_ledger(&mut ledger)?;
+    if Some(ledger.epoch()) != epoch {
+        return Err(AppError::new("STALE_EPOCH"));
+    }
+    let root = &state.layout.as_ref().ok_or_else(|| AppError::new("STORAGE_UNAVAILABLE"))?.root;
+    state.maintenance.lock().map_err(|_| AppError::unexpected())?
+        .save(ledger, root, artifact_id, id, chosen.as_deref())
+}
+
+fn dispatch_backup_select(state: &AppState, raw: &Value, epoch: Option<&str>) -> Result<Value, AppError> {
+    validate_request(&rule(false, &[]), raw, epoch)?;
+    let layout = state.layout.as_ref().ok_or_else(|| AppError::new("STORAGE_UNAVAILABLE"))?;
+    let picker = state.backup_picker.lock().map_err(|_| AppError::unexpected())?;
+    {
+        let mut guard = state.ledger.lock().map_err(|_| AppError::unexpected())?;
+        let ledger = state.require_ledger(&mut guard)?;
+        if Some(ledger.epoch()) != epoch { return Err(AppError::new("STALE_EPOCH")); }
+    }
+    let path = picker();
+    let mut guard = state.ledger.lock().map_err(|_| AppError::unexpected())?;
+    let ledger = state.require_ledger(&mut guard)?;
+    if Some(ledger.epoch()) != epoch { return Err(AppError::new("STALE_EPOCH")); }
+    state.maintenance.lock().map_err(|_| AppError::unexpected())?
+        .select_backup(layout, ledger, path.as_deref())
 }
 
 fn apply_appearance(state: &AppState, source: &Value) -> Result<Value, AppError> {
@@ -1551,10 +1697,28 @@ mod tests {
 
     #[test]
     fn privacy_and_close_routes_apply_epoch_and_field_validation() {
-        let state = AppState::from_layout(None);
+        let mut state = AppState::from_layout(None);
+        let copied = Arc::new(Mutex::new(String::new()));
+        let opened = Arc::new(Mutex::new(String::new()));
+        let clipboard = Arc::clone(&copied);
+        let external = Arc::clone(&opened);
+        *state.desktop.get_mut().unwrap() = crate::desktop::DesktopServices {
+            copy: Box::new(move |text| {
+                *clipboard.lock().unwrap() = text.to_owned();
+                Ok(())
+            }),
+            open: Box::new(move |url| {
+                *external.lock().unwrap() = url.to_owned();
+                Ok(())
+            }),
+        };
         let epoch = epoch(&state);
         let copy = call(&state, "privacy.copy", epoch.clone(), json!({}));
         assert_eq!(copy["data"], json!({"copied": true, "version": "0.2.0"}));
+        assert_eq!(*copied.lock().unwrap(), crate::privacy::privacy_text());
+        let result = call(&state, "window.openBillingDocs", epoch.clone(), json!({}));
+        assert_eq!(result["ok"], true);
+        assert_eq!(*opened.lock().unwrap(), "https://api-docs.deepseek.com/zh-cn/quick_start/pricing/");
 
         let invalid = call(
             &state,
@@ -1563,7 +1727,7 @@ mod tests {
             json!({"ready": "true"}),
         );
         assert_eq!(invalid["error"]["code"], "FIELD_INVALID");
-        assert!(!state.close_ready.load(Ordering::SeqCst));
+        assert!(!state.close.lock().unwrap().ready());
         for ready in [true, false] {
             let result = call(
                 &state,
@@ -1573,7 +1737,7 @@ mod tests {
             );
             assert_eq!(result["ok"], true);
             assert_eq!(result["data"], Value::Null);
-            assert_eq!(state.close_ready.load(Ordering::SeqCst), ready);
+            assert_eq!(state.close.lock().unwrap().ready(), ready);
         }
         for decision in ["allow", "cancel", "skip"] {
             let result = call(
@@ -1596,6 +1760,142 @@ mod tests {
             json!({"requestId": "bad-id", "decision": "allow"}),
         );
         assert_eq!(invalid["error"]["code"], "FIELD_INVALID");
+    }
+
+    #[test]
+    fn close_requests_are_epoch_bound_and_grant_one_native_close() {
+        use crate::desktop::NativeClose;
+        let state = AppState::from_layout(None);
+        let epoch = epoch(&state);
+        assert!(matches!(state.request_native_close(), NativeClose::Prevent(None)));
+        assert_eq!(call(&state, "window.closeReady", epoch.clone(), json!({"ready": true}))["ok"], true);
+        let NativeClose::Prevent(Some(request)) = state.request_native_close() else {
+            panic!("expected close event");
+        };
+        assert_eq!(request.data_epoch, epoch.as_str().unwrap());
+        assert!(matches!(state.request_native_close(), NativeClose::Prevent(None)));
+        let payload = json!({"requestId": request.request_id, "decision": "allow"});
+        let stale_epoch = json!(Uuid::new_v4().to_string());
+        assert_eq!(call(&state, "window.resolveClose", stale_epoch, payload.clone())["error"]["code"], "STALE_EPOCH");
+        assert_eq!(call(&state, "window.resolveClose", epoch.clone(), payload.clone())["ok"], true);
+        assert!(matches!(state.request_native_close(), NativeClose::Permit));
+        assert_eq!(call(&state, "window.resolveClose", epoch, payload)["error"]["code"], "STATE_CONFLICT");
+        assert!(matches!(state.request_native_close(), NativeClose::Prevent(Some(_))));
+    }
+
+    #[test]
+    fn csv_export_uses_snapshot_and_native_save_outside_the_data_root() {
+        let dir = TestDir::new();
+        let mut state = AppState::from_layout(Some(StorageLayout::at(dir.0.join("app-data"))));
+        let target = dir.0.join("transactions.csv");
+        let root_target = state.layout.as_ref().unwrap().root.join("blocked.csv");
+        let choices = Mutex::new(vec![target.clone(), root_target.clone()]);
+        *state.artifact_picker.get_mut().unwrap() = Box::new(move |_| choices.lock().unwrap().pop());
+        let mut row = manual();
+        row["name"] = json!("  =1+1");
+        let epoch = epoch(&state);
+        assert_eq!(mutation(&state, "transaction.create", &epoch, row, REQUEST_ID)["ok"], true);
+        let mut input = json!({"filter":{"dateStart":null,"dateEnd":null,"nameQuery":null,"categoryIds":[],"deleted":"active"},"snapshotRevision":0});
+        let run = |input: Value| mutation(&state, "transaction.exportCsv", &epoch, input, REQUEST_ID);
+        assert_eq!(run(input.clone())["error"]["code"], "SNAPSHOT_STALE");
+        input["snapshotRevision"] = Value::Null;
+        let created = run(input.clone());
+        assert_eq!(created["ok"], true, "{created}");
+        assert_eq!(created["data"]["recordCount"], 1);
+        assert_eq!(run(input)["data"], created["data"]);
+        let save = || mutation(&state, "artifact.save", &epoch, json!({"artifactId":created["data"]["artifactId"]}), &Uuid::new_v4().to_string());
+        assert_eq!(save()["error"]["code"], "PERMISSION_DENIED");
+        assert!(!root_target.exists());
+        assert_eq!(save()["data"], json!({"saved":true}));
+        let data = std::fs::read(target).unwrap();
+        assert!(data.starts_with(&[0xEF, 0xBB, 0xBF]));
+        let text = String::from_utf8(data).unwrap();
+        assert!(text.contains("\"'=1+1\""));
+        assert_eq!(text.matches("\r\n").count(), 2);
+    }
+
+    #[test]
+    fn backup_create_is_signed_and_replays_without_creating_another_archive() {
+        let dir = TestDir::new();
+        let state = test_state(&dir);
+        let epoch = epoch(&state);
+        let create = || mutation(&state, "backup.create", &epoch,
+            json!({"kind":"manual","containsPrivateDataAcknowledged":true}), REQUEST_ID);
+        let first = create();
+        assert_eq!(first["ok"], true, "{first}");
+        let id = first["data"]["record"]["id"].as_str().unwrap();
+        let path = dir.0.join("backups").join(format!("{id}.bkdb"));
+        let checked = crate::backup::inspect(&path).unwrap();
+        assert_eq!(checked.manifest.backup_id, id);
+        assert_eq!(checked.success.unwrap().mutation_id, REQUEST_ID);
+        assert_eq!(first["data"]["replayed"], false);
+        assert_eq!(create()["data"]["replayed"], true);
+        assert_eq!(call(&state, "backup.list", epoch, json!({}))["data"]["totalCount"], 1);
+    }
+
+    #[test]
+    fn restore_switches_once_and_reports_committed_after_reopen() {
+        let dir = TestDir::new();
+        let state = test_state(&dir);
+        let old = epoch(&state);
+        let backup = mutation(&state, "backup.create", &old,
+            json!({"kind":"manual","containsPrivateDataAcknowledged":true}), REQUEST_ID);
+        assert_eq!(backup["ok"], true, "{backup}");
+        let id = &backup["data"]["record"]["id"];
+        let preview = || call(&state, "backup.restore", old.clone(), json!({"mode":"preview","backupId":id}));
+        let initial = preview();
+        assert_eq!(initial["ok"], true, "{initial}");
+        assert_eq!(mutation(&state, "transaction.create", &old, manual(), REQUEST_ID)["ok"], true);
+        assert_eq!(call(&state, "window.closeReady", old.clone(), json!({"ready":true}))["ok"], true);
+        let NativeClose::Prevent(Some(close)) = state.request_native_close() else { panic!("expected close request"); };
+        let mutation_id = Uuid::new_v4().to_string();
+        let commit = |p: &Value| mutation(&state, "backup.restore", &old,
+            json!({"mode":"commit","restoreToken":p["data"]["restoreToken"],"currentDataWillBeReplaced":true}), &mutation_id);
+        assert_eq!(commit(&initial)["error"]["code"], "TOKEN_EXPIRED");
+        let committed = commit(&preview());
+        assert_eq!(committed["ok"], true, "{committed}");
+        let epoch = committed["dataEpoch"].clone();
+        assert_ne!(epoch, old);
+        assert_eq!(committed["data"]["revision"], 0);
+        assert_eq!(state.take_cancelled_close().unwrap().request_id, close.request_id);
+        let pre = committed["data"]["preRestoreBackupId"].as_str().unwrap();
+        assert!(dir.0.join("backups").join(format!("{pre}.bkdb")).is_file());
+        let log = std::fs::read_to_string(dir.0.join("data/restore-log.jsonl")).unwrap();
+        assert!(log.contains("\"status\":\"switching\"") && log.contains("\"status\":\"committed\""));
+        drop(state);
+        let reopened = test_state(&dir);
+        assert_eq!(call(&reopened, "backup.restoreStatus", epoch, json!({"restoreId":mutation_id}))["data"],
+            json!({"status":"committed","result":committed["data"]}));
+    }
+
+    #[test]
+    fn portable_backup_survives_export_and_import_into_another_data_root() {
+        let dir = TestDir::new();
+        let mut source = AppState::from_layout(Some(StorageLayout::at(dir.0.join("source"))));
+        let exported = dir.0.join("portable.bkdb");
+        let output = exported.clone();
+        *source.artifact_picker.get_mut().unwrap() = Box::new(move |_| Some(output.clone()));
+        let source_epoch = epoch(&source);
+        let created = mutation(&source, "backup.create", &source_epoch,
+            json!({"kind":"manual","containsPrivateDataAcknowledged":true}), REQUEST_ID);
+        assert_eq!(created["ok"], true, "{created}");
+        let id = &created["data"]["record"]["id"];
+        let artifact = call(&source, "backup.artifact", source_epoch.clone(), json!({"backupId":id}));
+        assert_eq!(artifact["ok"], true, "{artifact}");
+        let saved = mutation(&source, "artifact.save", &source_epoch,
+            json!({"artifactId":artifact["data"]["artifactId"]}), &Uuid::new_v4().to_string());
+        assert_eq!(saved["data"]["saved"], true, "{saved}");
+        assert!(std::fs::read(&exported).unwrap().ends_with(crate::backup::witness::PORTABLE_MAGIC));
+        let mut destination = AppState::from_layout(Some(StorageLayout::at(dir.0.join("destination"))));
+        *destination.backup_picker.get_mut().unwrap() = Box::new(move || Some(exported.clone()));
+        let target_epoch = epoch(&destination);
+        let selected = call(&destination, "backup.select", target_epoch.clone(), json!({}));
+        assert_eq!(selected["ok"], true, "{selected}");
+        let imported = mutation(&destination, "backup.import", &target_epoch,
+            json!({"selectionToken":selected["data"]["selectionToken"],"containsPrivateDataAcknowledged":true}), REQUEST_ID);
+        assert_eq!(imported["data"]["backupId"], *id, "{imported}");
+        let inspected = crate::backup::inspect(&dir.0.join("destination/backups").join(format!("{}.bkdb", id.as_str().unwrap()))).unwrap();
+        assert_eq!(inspected.success.unwrap().mutation_id, REQUEST_ID);
     }
 
     #[test]

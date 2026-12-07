@@ -1,9 +1,12 @@
 pub mod appearance;
+mod backup;
 mod candidate_schema;
 mod db;
+mod desktop;
 pub mod envelope;
 mod images;
 mod ledger;
+mod maintenance;
 pub mod paths;
 pub mod privacy;
 mod probe;
@@ -19,7 +22,7 @@ use router::{dispatch_ipc_with_foreground, AppState};
 use serde_json::Value;
 use tauri::http::{Method, Request, Response, Uri};
 use tauri::{
-    DragDropEvent, Manager, Theme, WebviewEvent, WebviewWindow, WebviewWindowBuilder, Window,
+    DragDropEvent, Emitter, Manager, Theme, WebviewEvent, WebviewWindow, WebviewWindowBuilder, Window,
     WindowEvent,
 };
 
@@ -35,12 +38,22 @@ async fn bookkeep_ipc(window: WebviewWindow, channel: String, request: Value) ->
         || channel.starts_with("image.")
         || channel.starts_with("recognition.")
         || channel.starts_with("candidate.")
+        || channel == "window.openBillingDocs"
+        || channel.starts_with("backup.")
+        || matches!(channel.as_str(), "transaction.exportCsv" | "artifact.save")
     {
         let app = window.app_handle().clone();
         let label = window.label().to_owned();
         let request_id = envelope::extract_request_id(&request);
         return tauri::async_runtime::spawn_blocking(move || {
-            router::dispatch_ipc(&app.state::<AppState>(), &label, &channel, request)
+            let state = app.state::<AppState>();
+            let response = router::dispatch_ipc(&state, &label, &channel, request);
+            if channel == "backup.restore" && response["ok"] == true {
+                if let Some(cancelled) = state.take_cancelled_close() {
+                    let _ = app.emit("window/closeCancelled", cancelled);
+                }
+            }
+            response
         })
         .await
         .unwrap_or_else(|_| {
@@ -64,8 +77,14 @@ async fn bookkeep_ipc(window: WebviewWindow, channel: String, request: Value) ->
     } else {
         Default::default()
     };
+    let allow_close = channel == "window.resolveClose" && request["payload"]["decision"] == "allow";
     let response =
         dispatch_ipc_with_foreground(&state, window.label(), &channel, request, foreground);
+    if allow_close && response["ok"] == true && window.close().is_err() {
+        if let Ok(mut close) = state.close.lock() {
+            close.revoke_permit();
+        }
+    }
     if channel == "appearance.apply" && response["ok"] == true {
         let theme = match response["data"].as_str() {
             Some("light") => Some(Theme::Light),
@@ -157,6 +176,15 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![bookkeep_ipc])
         .on_window_event(|window, event| {
             if window.label() == "main" {
+                if let WindowEvent::CloseRequested { api, .. } = event {
+                    if let desktop::NativeClose::Prevent(request) = window.state::<AppState>().request_native_close() {
+                        api.prevent_close();
+                        if let Some(request) = request {
+                            let _ = window.emit("window/closeRequested", request);
+                        }
+                    }
+                    return;
+                }
                 let foreground = match event {
                     WindowEvent::Focused(false) | WindowEvent::Destroyed => false,
                     WindowEvent::Focused(true) | WindowEvent::Resized(_) => is_foreground(window),
@@ -183,6 +211,12 @@ pub fn run() {
                 .on_navigation(|url| is_allowed_navigation_url(url.as_str(), tauri::is_dev()))
                 .on_new_window(|_, _| tauri::webview::NewWindowResponse::Deny)
                 .build()?;
+            #[cfg(windows)]
+            {
+                let owner = window.hwnd()?.0 as isize;
+                state.desktop.lock().map_err(|_| "INTERNAL_ERROR")?.copy =
+                    Box::new(move |text| desktop::copy_text(owner, text));
+            }
             state.sample_foreground(is_foreground(&window.as_ref().window()));
             Ok(())
         })

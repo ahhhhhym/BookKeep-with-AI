@@ -1,6 +1,14 @@
 pub(crate) fn hash_payload(value: &Value) -> String {
     super::canonical::hash_payload(value)
 }
+
+pub(crate) fn js_json(value: &Value) -> String {
+    super::canonical::canonical_json(value)
+}
+
+pub(crate) fn archive_date(date: &str) -> bool {
+    super::statistics::day_number(date).is_some()
+}
 pub(crate) fn review_name_key(value: &str) -> String {
     super::validation::normalize_name_key(value)
 }
@@ -161,8 +169,67 @@ impl LedgerStore {
             clock,
         };
         if meta.schema_version >= 4 && store.recovery.is_none() {
+            if let Err(error) = crate::backup::reconcile_catalog(&mut store, layout) {
+                eprintln!("[bookkeep] backup catalog reconciliation deferred {}", error.code());
+            }
             achievements::settle_achievements_after_success(store.read_context());
         }
+        Ok(store)
+    }
+
+    pub(crate) fn record_backup_success(db: &Connection, success: &crate::backup::witness::Success) -> Result<(), AppError> {
+        if success.succeeded_at > now_iso() {
+            return Err(AppError::new("BACKUP_INVALID"));
+        }
+        let date = &success.succeeded_at[..10];
+        let day_number = super::statistics::day_number(date).ok_or_else(|| AppError::new("BACKUP_INVALID"))?;
+        let hour = success.succeeded_at[11..13].parse::<i64>().map_err(|_| AppError::new("BACKUP_INVALID"))?;
+        let day = super::statistics::shanghai_today_from_ms((day_number * 24 + hour) * 3_600_000);
+        let mut query = db.prepare("SELECT succeeded_at,day FROM achievement_fact WHERE ledger_id=? AND kind='manual_backup' AND source_id=?")?;
+        let mut rows = query.query(rusqlite::params![success.ledger_id,success.backup_id])?;
+        if let Some(row) = rows.next()? {
+            if row.get::<_,String>(0)? != success.succeeded_at || row.get::<_,String>(1)? != day {
+                return Err(AppError::new("BACKUP_INVALID"));
+            }
+            return Ok(());
+        }
+        db.execute("INSERT INTO achievement_fact VALUES(?,'manual_backup',?,?,?,?,?)",
+            rusqlite::params![success.ledger_id,success.backup_id,success.succeeded_at,day,format!("archive/verified-{}",success.version),now_iso()])?;
+        Ok(())
+    }
+
+    pub(crate) fn open_staged(layout: &StorageLayout, pointer: &ActivePointer, success: Option<&crate::backup::witness::Success>) -> Result<Self, AppError> {
+        let path = pointer.database_path(layout);
+        let mut db = open_sqlite(&path, false)?;
+        let meta = inspect_meta(&db)?;
+        let epoch = pointer.data_epoch.clone().ok_or_else(AppError::unexpected)?;
+        db.execute("UPDATE app_meta SET data_epoch=?,active_generation=?,migration_state='clean',updated_at=? WHERE id='app'",
+            rusqlite::params![epoch,pointer.generation_id,now_iso()])?;
+        if meta.schema_version < LATEST_SCHEMA_VERSION {
+            let backups = path.with_file_name("migration-backups");
+            regular_path(&backups)?;
+            fs::create_dir(&backups).map_err(|_| AppError::new("STORAGE_UNAVAILABLE"))?;
+            let migrated = migrate_database(&mut db, &path, &backups, &pointer.generation_id)?;
+            if migrated.state != "clean" || migrated.schema_version != LATEST_SCHEMA_VERSION {
+                return Err(reason("RESTORE_FAILED", "STAGING_MIGRATION"));
+            }
+        }
+        let ledger = service::default_ledger(&db)?;
+        let ledger_id = ledger["id"].as_str().ok_or_else(AppError::unexpected)?.to_owned();
+        if Some(&ledger_id) != pointer.ledger_id.as_ref() || check_business(&db,&ledger_id,LATEST_SCHEMA_VERSION)?.is_some()
+            || !collect_integrity_violations(&db)?.is_empty()
+        {
+            return Err(reason("BACKUP_INVALID","STAGED_DATA_INVALID"));
+        }
+        if let Some(success) = success {
+            if success.ledger_id != ledger_id { return Err(AppError::new("BACKUP_INVALID")); }
+            Self::record_backup_success(&db, success)?;
+        }
+        let mut store = Self { db, ledger_id, epoch, recovery:None, cursor_key:crate::recognition::random_seed(),
+            shell:layout.shell.clone(), attachments:path.with_file_name("attachments"), clock:now_millis };
+        achievements::settle_achievements_after_success(store.read_context());
+        store.db.execute("UPDATE achievement_notice SET status='suppressed',state_at=? WHERE ledger_id=? AND status IN ('pending','shown')",
+            rusqlite::params![now_iso(),store.ledger_id])?;
         Ok(store)
     }
 
@@ -226,6 +293,15 @@ impl LedgerStore {
 
     pub(crate) fn shell(&self) -> &Path {
         &self.shell
+    }
+
+    pub(crate) fn csv_categories(&self) -> Result<Vec<Value>, AppError> {
+        service::categories(&self.db, &self.ledger_id, true)
+    }
+
+    pub(crate) fn csv_page(&mut self, filter: &Value, cursor: &Value) -> Result<Value, AppError> {
+        query::list(&mut self.db, &self.ledger_id, &self.epoch, &self.cursor_key,
+            &json!({"filter":filter,"page":{"limit":100,"cursor":cursor}}))
     }
 
     pub(crate) fn read_context(&mut self) -> LedgerContext<'_> {

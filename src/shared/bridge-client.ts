@@ -77,6 +77,7 @@ export interface BridgeTransport {
   invoke(channel: string, request: Record<string, unknown>): Promise<unknown>;
   subscribe(event: BridgeLifecycleEvent, handler: (payload: unknown) => void): () => void;
   resolveDroppedFilePaths?(files: readonly unknown[]): readonly string[] | Promise<readonly string[]>;
+  subscribeNativeDrop?: NonNullable<BookKeepApi['image']['onNativeDrop']>;
 }
 
 export function createBookKeepApi(transport: BridgeTransport): BookKeepApi {
@@ -168,6 +169,7 @@ export function createBookKeepApi(transport: BridgeTransport): BookKeepApi {
     },
     image: {
       select: () => invoke(IPC.imageSelect, {}, {mutation:false}),
+      ...(transport.subscribeNativeDrop && { onNativeDrop: transport.subscribeNativeDrop }),
       drop: async (files) => {
         if (!Array.isArray(files) || files.length < 1 || files.length > 20) {
           return { ok: false, error: { ...FALLBACK_ERROR, code: 'BATCH_LIMIT', message: 'BATCH_LIMIT' } };

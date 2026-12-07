@@ -138,6 +138,38 @@ describe('Tauri command transport', () => {
 });
 
 describe('Tauri lifecycle events', () => {
+  it('forwards native drag events and consumes registered drop handles once', async () => {
+    const { api, invoke, callbacks } = runtime();
+    const listener = vi.fn();
+    invoke.mockResolvedValueOnce(101).mockResolvedValueOnce(102).mockResolvedValueOnce(103);
+    const stop = api.image.onNativeDrop?.(listener);
+    const names = ['tauri://drag-enter', 'tauri://drag-leave', 'tauri://drag-drop'];
+    expect(invoke.mock.calls.map(([, args]) => args?.event)).toEqual(names);
+    await Promise.resolve();
+    callbacks.get(11)!({ payload: {} });
+    callbacks.get(12)!({ payload: null });
+    callbacks.get(13)!({ payload: { paths: [''] } });
+    expect(listener.mock.calls).toEqual([[{ kind: 'enter' }], [{ kind: 'leave' }]]);
+    const paths = ['C:/trusted.jpg'];
+    callbacks.get(13)!({ payload: { paths } });
+    const { kind, files } = listener.mock.calls[2]![0];
+    expect({ kind, files }).toEqual({ kind: 'drop', files: [{}] });
+    invoke.mockClear();
+    for (const invalid of [[{ path: paths[0] }], paths, [files[0], files[0]], [files[0], {}]]) {
+      expect(await api.image.drop(invalid)).toMatchObject({ ok: false, error: { code: 'PAYLOAD_INVALID' } });
+    }
+    expect(invoke).not.toHaveBeenCalled();
+    expect((await api.image.drop(files)).ok).toBe(true);
+    expect(invoke).toHaveBeenLastCalledWith(TAURI_BRIDGE_COMMAND, {
+      channel: IPC.imageDrop, request: expect.objectContaining({ dataEpoch: 'old', payload: { paths } }),
+    });
+    invoke.mockClear();
+    expect(await api.image.drop(files)).toMatchObject({ ok: false, error: { code: 'PAYLOAD_INVALID' } });
+    expect(invoke).not.toHaveBeenCalled();
+    stop?.();
+    expect(invoke.mock.calls).toEqual(names.map((event, index) => ['plugin:event|unlisten', { event, eventId: 101 + index }]));
+  });
+
   it('unwraps events, verifies close epochs and filters malformed or stale events', async () => {
     const { api, invoke, callbacks } = runtime();
     await api.settings.readAi();

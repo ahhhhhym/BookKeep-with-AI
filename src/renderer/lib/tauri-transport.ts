@@ -20,13 +20,10 @@ function unwrapTauriEventPayload(raw: unknown): unknown {
 }
 
 export function createTauriTransport(internals: TauriInternalsLike): BridgeTransport {
-  return {
-    invoke: (channel, request) => internals.invoke(TAURI_BRIDGE_COMMAND, { channel, request }),
-    subscribe: (event, handler) => {
+  const dropPaths = new WeakMap<object, string>();
+  const listen = (eventName: string, handler: (payload: unknown) => void): (() => void) => {
       if (typeof internals.transformCallback !== 'function') return () => {};
 
-      // Tauri v2 的原生事件名不允许点号，斜杠映射仅用于 Tauri 传输。
-      const eventName = event.replace('.', '/');
       let disposed = false;
       let eventId: number | null = null;
       const callbackId = internals.transformCallback(raw => {
@@ -64,8 +61,39 @@ export function createTauriTransport(internals: TauriInternalsLike): BridgeTrans
       })();
 
       return dispose;
+  };
+
+  return {
+    invoke: (channel, request) => internals.invoke(TAURI_BRIDGE_COMMAND, { channel, request }),
+    subscribe: (event, handler) => listen(event.replace('.', '/'), handler),
+    subscribeNativeDrop(listener) {
+      const stopEnter = listen('tauri://drag-enter', () => listener({ kind: 'enter' }));
+      const stopLeave = listen('tauri://drag-leave', () => listener({ kind: 'leave' }));
+      const stopDrop = listen('tauri://drag-drop', payload => {
+        if (typeof payload !== 'object' || payload === null || !('paths' in payload) || !Array.isArray(payload.paths)) return;
+        const paths = Array.from(payload.paths);
+        if (paths.length === 0 || paths.some(path => typeof path !== 'string' || !path.length)) return;
+        const files = paths.map(path => {
+          const handle = Object.freeze({});
+          dropPaths.set(handle, path);
+          return handle;
+        });
+        listener({ kind: 'drop', files: Object.freeze(files) });
+      });
+      return () => { stopEnter(); stopLeave(); stopDrop(); };
     },
-    // M1-B 通过原生 tauri://drag-drop 接入受控路径。浏览器 File 无法提供可信路径。
+    resolveDroppedFilePaths(files) {
+      const handles = new Set<object>();
+      const paths = Array.from(files, file => {
+        if (typeof file !== 'object' || file === null || handles.has(file)) throw new TypeError('Invalid drop handle');
+        const path = dropPaths.get(file);
+        if (path === undefined) throw new TypeError('Invalid drop handle');
+        handles.add(file);
+        return path;
+      });
+      for (const handle of handles) dropPaths.delete(handle);
+      return paths;
+    },
   };
 }
 

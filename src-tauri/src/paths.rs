@@ -1,4 +1,42 @@
 use std::path::{Component, Path, PathBuf};
+use crate::{db::active_pointer::regular_path, envelope::AppError};
+
+pub(crate) fn external_destination(target: &Path, root: &Path) -> Result<(), AppError> {
+    let denied = || AppError::new("PERMISSION_DENIED");
+    local_path(target)?;
+    regular_path(root).map_err(|_| denied())?;
+    let root = root.canonicalize().map_err(|_| denied())?;
+    let parent = target.parent().ok_or_else(denied)?.canonicalize().map_err(|_| denied())?;
+    let name = target.file_name().ok_or_else(denied)?;
+    let resolved = target.canonicalize().unwrap_or_else(|_| parent.join(name));
+    #[cfg(windows)]
+    let inside = Path::new(&resolved.to_string_lossy().to_uppercase())
+        .starts_with(Path::new(&root.to_string_lossy().to_uppercase()));
+    #[cfg(not(windows))]
+    let inside = resolved.starts_with(&root);
+    if inside {
+        return Err(denied());
+    }
+    Ok(())
+}
+
+pub(crate) fn local_path(target: &Path) -> Result<(), AppError> {
+    let denied = || AppError::new("PERMISSION_DENIED");
+    if !target.is_absolute()
+        || is_unc_or_device_path(&target.to_string_lossy())
+        || target.components().any(|part| match part {
+            Component::ParentDir | Component::CurDir => true,
+            Component::Normal(name) => {
+                let name = name.to_string_lossy();
+                name.contains(':') || name.ends_with(['.', ' '])
+            }
+            _ => false,
+        })
+    {
+        return Err(denied());
+    }
+    regular_path(target).map_err(|_| denied())
+}
 
 pub const STORAGE_ROOT_NAME: &str = "BookKeepAI";
 

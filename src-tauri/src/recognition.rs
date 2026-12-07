@@ -42,6 +42,11 @@ pub(crate) struct TokenCodec([u8; 32]);
 
 impl Default for TokenCodec {
     fn default() -> Self {
+        Self(random_seed())
+    }
+}
+
+pub(crate) fn random_seed() -> [u8; 32] {
         let mut bytes = [0; 32];
         #[cfg(windows)]
         {
@@ -58,13 +63,12 @@ impl Default for TokenCodec {
                 )
             };
             if status >= 0 {
-                return Self(bytes);
+                return bytes;
             }
         }
         bytes[..16].copy_from_slice(Uuid::new_v4().as_bytes());
         bytes[16..].copy_from_slice(Uuid::new_v4().as_bytes());
-        Self(bytes)
-    }
+        bytes
 }
 
 impl TokenCodec {
@@ -692,6 +696,15 @@ impl RecognitionService {
     pub(crate) fn stop(&self) {
         if let Ok(mut s) = self.schedule.lock() {
             s.stopped = true;
+            for (_, signal) in s.active.values() {
+                signal.cancel();
+            }
+            self.ready.notify_all();
+        }
+    }
+
+    pub(crate) fn cancel_generation(&self) {
+        if let Ok(s) = self.schedule.lock() {
             for (_, signal) in s.active.values() {
                 signal.cancel();
             }
