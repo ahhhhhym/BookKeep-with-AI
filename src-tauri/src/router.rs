@@ -4,6 +4,7 @@ use crate::envelope::{
     AppError, ChannelRule, EnvelopeBase, CANDIDATE_SCHEMA_VERSION, DEEPSEEK_ENDPOINT,
     DEEPSEEK_MODEL, MOCK_MODEL, PROMPT_VERSION,
 };
+use crate::ledger::{store::LedgerStore, validation as ledger_validation};
 use crate::paths::{resolve_storage_layout, StorageLayout};
 use crate::privacy::PRIVACY_VERSION;
 use serde_json::{json, Map, Value};
@@ -17,6 +18,8 @@ pub struct AppState {
     pub(crate) layout: Option<StorageLayout>,
     data_epoch: Mutex<Option<String>>,
     data_revision: AtomicI64,
+    ledger: Mutex<Option<LedgerStore>>,
+    ledger_startup_error: Option<AppError>,
     pub(crate) appearance: Mutex<ThemeSource>,
     close_ready: AtomicBool,
 }
@@ -24,11 +27,25 @@ pub struct AppState {
 impl AppState {
     pub fn from_layout(layout: Option<StorageLayout>) -> Self {
         let appearance = layout.as_ref().map(|layout| load_appearance(&layout.shell));
+        let (ledger, ledger_startup_error) = match layout.as_ref().map(LedgerStore::open) {
+            Some(Ok(ledger)) => (Some(ledger), None),
+            Some(Err(error)) => (None, Some(error)),
+            None => (None, None),
+        };
+        let epoch = ledger
+            .as_ref()
+            .map(|ledger| ledger.epoch().to_owned())
+            .or_else(|| layout.is_none().then(|| Uuid::new_v4().to_string()));
+        let revision = ledger
+            .as_ref()
+            .and_then(|ledger| ledger.revision().ok())
+            .unwrap_or(0);
         Self {
             layout,
-            // M1-B has no ledger store. Bootstrap epoch-bound shell calls for this run.
-            data_epoch: Mutex::new(Some(Uuid::new_v4().to_string())),
-            data_revision: AtomicI64::new(0),
+            data_epoch: Mutex::new(epoch),
+            data_revision: AtomicI64::new(revision),
+            ledger: Mutex::new(ledger),
+            ledger_startup_error,
             appearance: Mutex::new(appearance.unwrap_or_default()),
             close_ready: AtomicBool::new(false),
         }
@@ -70,10 +87,6 @@ const UNMIGRATED_CHANNELS: &[&str] = &[
     "candidate.reject",
     "candidate.restore",
     "candidate.update",
-    "category.create",
-    "category.disable",
-    "category.list",
-    "category.update",
     "dataset.command",
     "dataset.read",
     "dataset.save",
@@ -83,7 +96,6 @@ const UNMIGRATED_CHANNELS: &[&str] = &[
     "image.prepare",
     "image.resource",
     "image.select",
-    "ledger.ensureDefault",
     "provider.probe",
     "recognition.cancel",
     "recognition.resume",
@@ -98,12 +110,7 @@ const UNMIGRATED_CHANNELS: &[&str] = &[
     "statistics.summary",
     "statistics.topCategories",
     "statistics.topTransactions",
-    "transaction.create",
     "transaction.exportCsv",
-    "transaction.list",
-    "transaction.restore",
-    "transaction.softDelete",
-    "transaction.update",
     "window.openBillingDocs",
 ];
 
@@ -139,9 +146,35 @@ pub fn dispatch_ipc(
     };
     base.data_epoch = epoch.clone();
     drop(epoch);
+    let Ok(mut ledger) = state.ledger.lock() else {
+        return build_error_envelope(base, AppError::unexpected().to_payload());
+    };
+    let result = if let Some(spec) = ledger_validation::channel_rule(channel) {
+        (|| {
+            let request = validate_request(&spec, &raw_request, base.data_epoch.as_deref())?;
+            ledger_validation::validate_payload(channel, request.payload)?;
+            let ledger = ledger.as_mut().ok_or_else(|| {
+                state
+                    .ledger_startup_error
+                    .clone()
+                    .unwrap_or_else(|| AppError::new("STORAGE_UNAVAILABLE"))
+            })?;
+            ledger.dispatch(channel, &request)
+        })()
+    } else {
+        dispatch(
+            state,
+            channel,
+            &raw_request,
+            base.data_epoch.as_deref(),
+            ledger.as_ref().map(LedgerStore::ledger_id),
+        )
+    };
+    if let Some(revision) = ledger.as_ref().and_then(|ledger| ledger.revision().ok()) {
+        state.data_revision.store(revision, Ordering::SeqCst);
+    }
     base.data_revision = state.data_revision.load(Ordering::SeqCst);
-
-    match dispatch(state, channel, &raw_request, base.data_epoch.as_deref()) {
+    match result {
         Ok(data) => build_ok_envelope(base, data),
         Err(error) => build_error_envelope(base, error.to_payload()),
     }
@@ -152,6 +185,7 @@ fn dispatch(
     channel: &str,
     raw: &Value,
     epoch: Option<&str>,
+    ledger_id: Option<&str>,
 ) -> Result<Value, AppError> {
     // M1-A already sends providerId. The M1-B spelling is accepted as an alias,
     // with exactly one of the two required for a valid request.
@@ -194,7 +228,7 @@ fn dispatch(
             "secretMode": "absent",
             "configured": false,
             "settingsVersion": 0,
-            "ledgerId": null,
+            "ledgerId": ledger_id,
         })),
         "settings.status" | "settings.readStatus" => Ok(json!({
             "configured": false, "mode": "absent", "encryptionAvailable": true,

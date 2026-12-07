@@ -82,7 +82,7 @@ pub struct AppErrorPayload {
     pub retry_after_ms: Option<u64>,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct AppError {
     code: &'static str,
     field_errors: Vec<FieldIssue>,
