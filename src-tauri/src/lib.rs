@@ -9,6 +9,8 @@ pub mod privacy;
 mod probe;
 mod provider_transport;
 mod rate_limit;
+mod recognition;
+mod review;
 pub mod router;
 mod secrets;
 
@@ -29,7 +31,11 @@ fn is_foreground(window: &Window) -> bool {
 
 #[tauri::command]
 async fn bookkeep_ipc(window: WebviewWindow, channel: String, request: Value) -> Value {
-    if channel == "provider.probe" || channel.starts_with("image.") {
+    if channel == "provider.probe"
+        || channel.starts_with("image.")
+        || channel.starts_with("recognition.")
+        || channel.starts_with("candidate.")
+    {
         let app = window.app_handle().clone();
         let label = window.label().to_owned();
         let request_id = envelope::extract_request_id(&request);

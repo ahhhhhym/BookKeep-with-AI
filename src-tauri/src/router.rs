@@ -17,13 +17,17 @@ use crate::privacy::PRIVACY_VERSION;
 use crate::probe::{ProbeService, FIXTURE_ID};
 use crate::provider_transport::ReqwestTransport;
 use crate::rate_limit::{RateLimiter, SECRET_SUBMIT_RATE_LIMIT};
+use crate::recognition::{self, RecognitionService, IMPORT_PROMPT, JOB_STATES, NOTICE_VERSION};
+use crate::review::{
+    ReviewActivityService, ReviewService, ACTIVITY_EVENTS, EDITABLE_FIELDS, REVIEW_STATES,
+};
 use crate::secrets::{DpapiEncryption, SecretStore};
 use serde_json::{json, Map, Value};
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::{
     atomic::{AtomicBool, AtomicI64, Ordering},
-    Mutex,
+    Arc, Mutex,
 };
 use uuid::Uuid;
 
@@ -31,12 +35,16 @@ pub struct AppState {
     pub(crate) layout: Option<StorageLayout>,
     data_epoch: Mutex<Option<String>>,
     data_revision: AtomicI64,
-    ledger: Mutex<Option<LedgerStore>>,
+    ledger: Arc<Mutex<Option<LedgerStore>>>,
     ledger_startup_error: Option<AppError>,
     pub(crate) appearance: Mutex<ThemeSource>,
     close_ready: AtomicBool,
     foreground_clock: Mutex<ForegroundClock>,
-    secrets: Mutex<SecretStore>,
+    secrets: Arc<Mutex<SecretStore>>,
+    recognition: Arc<RecognitionService>,
+    recognition_startup_error: Option<AppError>,
+    review: ReviewService,
+    review_activity: Mutex<ReviewActivityService>,
     secret_limiter: Mutex<RateLimiter>,
     probe: ProbeService,
     images: Mutex<ImageService>,
@@ -59,6 +67,9 @@ impl AppState {
         if let Some(ledger) = ledger.as_mut() {
             images.startup(ledger);
         }
+        let recognition_startup_error = ledger
+            .as_mut()
+            .and_then(|ledger| RecognitionService::recover(ledger).err());
         let revision = ledger
             .as_ref()
             .and_then(|ledger| ledger.revision().ok())
@@ -69,7 +80,11 @@ impl AppState {
         );
         let logs = layout.as_ref().map(|paths| paths.logs.clone());
         Self {
-            secrets: Mutex::new(secrets),
+            secrets: Arc::new(Mutex::new(secrets)),
+            recognition: Arc::new(RecognitionService::default()),
+            recognition_startup_error,
+            review: ReviewService::default(),
+            review_activity: Mutex::new(ReviewActivityService::default()),
             secret_limiter: Mutex::new(RateLimiter::new(SECRET_SUBMIT_RATE_LIMIT)),
             probe: ProbeService::new(logs, Box::new(ReqwestTransport)),
             images: Mutex::new(images),
@@ -77,7 +92,7 @@ impl AppState {
             layout,
             data_epoch: Mutex::new(epoch),
             data_revision: AtomicI64::new(revision),
-            ledger: Mutex::new(ledger),
+            ledger: Arc::new(Mutex::new(ledger)),
             ledger_startup_error,
             appearance: Mutex::new(appearance.unwrap_or_default()),
             close_ready: AtomicBool::new(false),
@@ -131,6 +146,12 @@ impl AppState {
     }
 }
 
+impl Drop for AppState {
+    fn drop(&mut self) {
+        self.recognition.stop();
+    }
+}
+
 const fn rule(allow_null_epoch: bool, required_keys: &'static [&'static str]) -> ChannelRule {
     ChannelRule {
         allow_null_epoch,
@@ -150,23 +171,9 @@ const UNMIGRATED_CHANNELS: &[&str] = &[
     "backup.restore",
     "backup.restoreStatus",
     "backup.select",
-    "candidate.approve",
-    "candidate.delete",
-    "candidate.list",
-    "candidate.reject",
-    "candidate.restore",
-    "candidate.update",
     "dataset.command",
     "dataset.read",
     "dataset.save",
-    "recognition.cancel",
-    "recognition.resume",
-    "recognition.retry",
-    "recognition.start",
-    "recognition.status",
-    "review.activity",
-    "review.metrics",
-    "skeleton.mockRecognition",
     "transaction.exportCsv",
     "window.openBillingDocs",
 ];
@@ -223,6 +230,11 @@ pub(crate) fn dispatch_ipc_with_foreground(
     if matches!(channel, "provider.probe" | "image.select") {
         let result =
             dispatch_long_running(state, channel, &raw_request, base.data_epoch.as_deref());
+        if let Ok(ledger) = state.ledger.lock() {
+            if let Some(revision) = ledger.as_ref().and_then(|ledger| ledger.revision().ok()) {
+                state.data_revision.store(revision, Ordering::SeqCst);
+            }
+        }
         base.data_revision = state.data_revision.load(Ordering::SeqCst);
         if let Ok(epoch) = state.data_epoch.lock() {
             base.data_epoch = epoch.clone();
@@ -256,6 +268,22 @@ pub(crate) fn dispatch_ipc_with_foreground(
             } else {
                 ledger.dispatch(channel, &request)
             }
+        })()
+    } else if let Some(spec) = review_import_rule(channel, &raw_request["payload"]) {
+        (|| {
+            let request = validate_request(&spec, &raw_request, base.data_epoch.as_deref())?;
+            let input = json!(request.payload);
+            validate_review_import_input(channel, &input)?;
+            if channel == "skeleton.mockRecognition" {
+                return recognition::mock_diagnostic(&input["scenario"]);
+            }
+            dispatch_review_import(
+                state,
+                state.require_ledger(&mut ledger)?,
+                channel,
+                &input,
+                request.mutation_id,
+            )
         })()
     } else if let Some(spec) = image_rule(channel) {
         (|| {
@@ -511,6 +539,336 @@ fn validate_secret_input(payload: &Map<String, Value>) -> Result<(), AppError> {
         error = error.with_field(&issue.path, &issue.code);
     }
     Err(error)
+}
+
+fn review_import_rule(channel: &str, input: &Value) -> Option<ChannelRule> {
+    Some(match channel {
+        "skeleton.mockRecognition" => rule(true, &["scenario"]),
+        "recognition.start" => mutation_rule(&[
+            "images",
+            "provider",
+            "promptVersion",
+            "uploadConsent",
+            "forceNew",
+            "reason",
+        ]),
+        "recognition.cancel" => mutation_rule(&["jobId", "expectedVersion"]),
+        "recognition.retry" | "recognition.resume" => mutation_rule(&[
+            "jobId",
+            "expectedVersion",
+            "possibleChargeAccepted",
+            "uploadConsent",
+        ]),
+        "recognition.status" => rule(false, &["jobId", "statusFilter", "page"]),
+        "candidate.list" => ChannelRule {
+            optional_keys: &["reviewStates"],
+            ..rule(false, &["jobId", "page"])
+        },
+        "candidate.delete" | "candidate.restore" => mutation_rule(&["id", "expectedVersion"]),
+        "candidate.reject" => mutation_rule(&["id", "expectedVersion", "reason"]),
+        "candidate.update" => ChannelRule {
+            optional_keys: &[
+                "patch",
+                "duplicateResolution",
+                "reviewDigest",
+                "warningCode",
+                "field",
+            ],
+            ..mutation_rule(&["id", "expectedVersion", "action", "reason"])
+        },
+        "candidate.approve" => ChannelRule {
+            optional_keys: &[
+                "id",
+                "expectedVersion",
+                "confirmation",
+                "items",
+                "previewToken",
+            ],
+            require_mutation_id: matches!(input["mode"].as_str(), Some("single" | "commit")),
+            ..rule(false, &["mode"])
+        },
+        "review.activity" => rule(false, &["jobId", "event"]),
+        "review.metrics" => rule(false, &["jobId"]),
+        _ => return None,
+    })
+}
+
+fn exact_keys(value: &Value, keys: &[&str]) -> bool {
+    value
+        .as_object()
+        .is_some_and(|o| o.len() == keys.len() && keys.iter().all(|k| o.contains_key(*k)))
+}
+
+fn uuid_value(value: &Value) -> bool {
+    value.as_str().is_some_and(is_uuid_v4)
+}
+
+fn hash_value(value: &Value) -> bool {
+    value
+        .as_str()
+        .is_some_and(|s| s.len() == 64 && s.bytes().all(|b| matches!(b,b'0'..=b'9'|b'a'..=b'f')))
+}
+
+fn wire_text(value: &Value, max: usize) -> bool {
+    value
+        .as_str()
+        .is_some_and(|s| s.encode_utf16().count() <= max)
+}
+
+fn enum_value(value: &Value, allowed: &[&str]) -> bool {
+    value.as_str().is_some_and(|s| allowed.contains(&s))
+}
+
+fn enum_array(value: &Value, allowed: &[&str]) -> bool {
+    value.as_array().is_some_and(|items| {
+        items.len() <= allowed.len() && items.iter().all(|v| enum_value(v, allowed))
+    })
+}
+
+fn job_version(input: &Value) -> bool {
+    uuid_value(&input["jobId"])
+        && safe_integer(&input["expectedVersion"], 1, 2_147_483_646).is_some()
+}
+
+fn candidate_version(input: &Value) -> bool {
+    uuid_value(&input["id"]) && safe_integer(&input["expectedVersion"], 1, 2_147_483_647).is_some()
+}
+
+fn upload_consent(value: &Value) -> bool {
+    exact_keys(value, &["preparedHash", "confirmed", "noticeVersion"])
+        && hash_value(&value["preparedHash"])
+        && value["confirmed"] == true
+        && value["noticeVersion"] == NOTICE_VERSION
+}
+
+fn valid_start(input: &Value) -> bool {
+    let (Some(images), Some(consents)) = (
+        input["images"].as_array(),
+        input["uploadConsent"].as_array(),
+    ) else {
+        return false;
+    };
+    (1..=20).contains(&images.len())
+        && images.iter().all(|item| {
+            exact_keys(item, &["imageAssetId", "preparedHash"])
+                && uuid_value(&item["imageAssetId"])
+                && hash_value(&item["preparedHash"])
+        })
+        && consents.len() == images.len()
+        && consents.iter().all(upload_consent)
+        && enum_value(&input["provider"], &["mock", "deepseek"])
+        && input["promptVersion"] == IMPORT_PROMPT
+        && input["forceNew"].is_boolean()
+        && (input["reason"].is_null()
+            || (wire_text(&input["reason"], 500)
+                && input["reason"].as_str().is_some_and(|s| {
+                    !s.trim_matches(|c: char| {
+                        (c.is_whitespace() && c != '\u{85}') || c == '\u{feff}'
+                    })
+                    .is_empty()
+                })))
+        && (input["forceNew"] != true || !input["reason"].is_null())
+}
+
+fn valid_page(page: &Value) -> bool {
+    exact_keys(page, &["limit", "cursor"])
+        && safe_integer(&page["limit"], 1, 100).is_some()
+        && (page["cursor"].is_null() || wire_text(&page["cursor"], 2048))
+}
+
+fn valid_patch(patch: &Value) -> bool {
+    patch.as_object().is_some_and(|o| {
+        !o.is_empty()
+            && o.iter().all(|(k, v)| {
+                EDITABLE_FIELDS.contains(&k.as_str())
+                    && if v.is_null() {
+                        k != "timePrecision"
+                    } else {
+                        match k.as_str() {
+                            "amountFen" => {
+                                safe_integer(v, -MAX_SAFE_INTEGER, MAX_SAFE_INTEGER).is_some()
+                            }
+                            "timePrecision" => enum_value(v, &["unknown", "date", "minute"]),
+                            "transactionKind" => enum_value(
+                                v,
+                                &[
+                                    "expense", "refund", "transfer", "income", "failed", "closed",
+                                ],
+                            ),
+                            "amountBasis" => enum_value(v, &["paid_total", "line_payment"]),
+                            "groupKey" => v.as_str().is_some_and(|s| {
+                                (1..=64).contains(&s.len())
+                                    && s.bytes().all(|b| (0x21..=0x7e).contains(&b))
+                            }),
+                            _ => wire_text(v, 100),
+                        }
+                    }
+            })
+    })
+}
+
+fn valid_update(input: &Value) -> bool {
+    if !candidate_version(input)
+        || crate::ledger::store::review_text(&input["reason"], 500).is_err()
+    {
+        return false;
+    }
+    let mut keys = vec!["id", "expectedVersion", "reason", "action"];
+    let valid = match input["action"].as_str() {
+        Some("edit") => {
+            keys.push("patch");
+            valid_patch(&input["patch"])
+        }
+        Some("reopen") => true,
+        Some("resolve_duplicate") => {
+            keys.extend(["duplicateResolution", "reviewDigest"]);
+            enum_value(&input["duplicateResolution"], &["distinct", "duplicate"])
+                && hash_value(&input["reviewDigest"])
+        }
+        Some("resolve_warning") => {
+            keys.extend(["warningCode", "field", "reviewDigest"]);
+            wire_text(&input["warningCode"], 64)
+                && (input["field"].is_null() || wire_text(&input["field"], 64))
+                && hash_value(&input["reviewDigest"])
+        }
+        _ => false,
+    };
+    valid && exact_keys(input, &keys)
+}
+
+fn valid_approval_item(input: &Value, keys: &[&str]) -> bool {
+    let confirm = &input["confirmation"];
+    exact_keys(input, keys)
+        && candidate_version(input)
+        && exact_keys(
+            confirm,
+            &[
+                "amount",
+                "date",
+                "name",
+                "category",
+                "confirmedVersion",
+                "reviewDigest",
+            ],
+        )
+        && ["amount", "date", "name", "category"]
+            .into_iter()
+            .all(|key| confirm[key].is_boolean())
+        && safe_integer(&confirm["confirmedVersion"], 1, 2_147_483_647).is_some()
+        && hash_value(&confirm["reviewDigest"])
+}
+
+fn valid_approval(input: &Value) -> bool {
+    match input["mode"].as_str() {
+        Some("single") => {
+            valid_approval_item(input, &["mode", "id", "expectedVersion", "confirmation"])
+        }
+        Some("commit") => {
+            exact_keys(input, &["mode", "previewToken"])
+                && wire_text(&input["previewToken"], 200_000)
+        }
+        Some("preview") => {
+            exact_keys(input, &["mode", "items"])
+                && input["items"].as_array().is_some_and(|items| {
+                    let mut seen = HashSet::new();
+                    (1..=100).contains(&items.len())
+                        && items.iter().all(|item| {
+                            valid_approval_item(item, &["id", "expectedVersion", "confirmation"])
+                                && seen.insert(item["id"].as_str())
+                        })
+                })
+        }
+        _ => false,
+    }
+}
+
+fn validate_review_import_input(channel: &str, input: &Value) -> Result<(), AppError> {
+    let job_or_null = || input["jobId"].is_null() || uuid_value(&input["jobId"]);
+    let valid = match channel {
+        "skeleton.mockRecognition" => return Ok(()),
+        "recognition.start" => valid_start(input),
+        "recognition.cancel" => job_version(input),
+        "recognition.retry" | "recognition.resume" => {
+            job_version(input)
+                && input["possibleChargeAccepted"] == true
+                && upload_consent(&input["uploadConsent"])
+        }
+        "recognition.status" => {
+            job_or_null()
+                && valid_page(&input["page"])
+                && enum_array(&input["statusFilter"], JOB_STATES)
+        }
+        "candidate.list" => {
+            job_or_null()
+                && valid_page(&input["page"])
+                && input
+                    .get("reviewStates")
+                    .is_none_or(|states| enum_array(states, REVIEW_STATES))
+        }
+        "candidate.delete" | "candidate.restore" => candidate_version(input),
+        "candidate.reject" => {
+            candidate_version(input)
+                && crate::ledger::store::review_text(&input["reason"], 500).is_ok()
+        }
+        "candidate.update" => valid_update(input),
+        "candidate.approve" => valid_approval(input),
+        "review.activity" => {
+            uuid_value(&input["jobId"]) && enum_value(&input["event"], ACTIVITY_EVENTS)
+        }
+        "review.metrics" => job_or_null(),
+        _ => false,
+    };
+    if valid {
+        return Ok(());
+    }
+    let issue = if channel.starts_with("review.") {
+        "INVALID_MAINTENANCE_INPUT"
+    } else if channel.starts_with("recognition.") || channel == "candidate.list" {
+        "INVALID_IMPORT_INPUT"
+    } else {
+        "INVALID_REVIEW_INPUT"
+    };
+    Err(AppError::new("PAYLOAD_INVALID").with_field("payload", issue))
+}
+
+fn dispatch_review_import(
+    state: &AppState,
+    ledger: &mut LedgerStore,
+    channel: &str,
+    input: &Value,
+    mutation: Option<&str>,
+) -> Result<Value, AppError> {
+    let mutation = || {
+        mutation.ok_or_else(|| {
+            AppError::new("PAYLOAD_INVALID")
+                .with_field("request.mutationId", "MUTATION_ID_REQUIRED")
+        })
+    };
+    match channel {
+        "recognition.status" => state.recognition.status(ledger, input),
+        "recognition.start" | "recognition.cancel" | "recognition.retry" | "recognition.resume" => {
+            if let Some(error) = &state.recognition_startup_error {
+                return Err(error.clone());
+            }
+            let result =
+                state
+                    .recognition
+                    .mutate(ledger, &state.secrets, channel, input, mutation()?)?;
+            state.recognition.wake(&state.ledger, &state.secrets);
+            Ok(result)
+        }
+        "candidate.list" => state.review.list(ledger, &state.recognition.codec, input),
+        "candidate.approve" if input["mode"] == "preview" => state.review.preview(ledger, input),
+        "candidate.approve" | "candidate.update" | "candidate.reject" | "candidate.delete"
+        | "candidate.restore" => state.review.mutate(ledger, channel, input, mutation()?),
+        "review.activity" => state
+            .review_activity
+            .lock()
+            .map_err(|_| AppError::unexpected())?
+            .record(ledger, input, crate::ledger::now_millis()),
+        "review.metrics" => ReviewActivityService::metrics(ledger, input["jobId"].as_str()),
+        _ => Err(AppError::unexpected()),
+    }
 }
 
 fn image_rule(channel: &str) -> Option<ChannelRule> {
@@ -1287,10 +1645,10 @@ mod tests {
         use crate::secrets::tests::MockEncryption;
         let storage = StorageLayout::at(dir.0.clone());
         let mut state = AppState::from_layout(Some(storage.clone()));
-        state.secrets = Mutex::new(SecretStore::new(
+        state.secrets = Arc::new(Mutex::new(SecretStore::new(
             Some(&storage.secrets),
             Box::new(MockEncryption(true)),
-        ));
+        )));
         state.probe = ProbeService::new(
             Some(storage.logs),
             Box::new(MockHttp(
@@ -1524,5 +1882,874 @@ mod tests {
             crate::preview_response(&state, "main", &request).status(),
             404
         );
+    }
+
+    fn m3_write(state: &AppState, channel: &str, input: Value) -> Value {
+        mutation(state, channel, &epoch(state), input, &recognition::uuid())
+    }
+
+    fn m3_read(state: &AppState, channel: &str, input: Value) -> Value {
+        call(state, channel, epoch(state), input)
+    }
+
+    fn m3_ok(result: Value) -> Value {
+        assert_eq!(result["ok"], true, "{result}");
+        result["data"].clone()
+    }
+
+    fn m3_prepared(state: &AppState, dir: &TestDir) -> Value {
+        let path = dir.0.join("m3-source.png");
+        std::fs::write(&path, crate::probe::FIXTURE).unwrap();
+        state.authorize_image_drop(&[path.clone()]);
+        let selected = m3_ok(m3_read(state, "image.drop", json!({"paths":[path]})));
+        let imported = m3_ok(m3_write(
+            state,
+            "image.import",
+            json!({"selectionTokens":selected["tokens"],"retention":"keep_original"}),
+        ));
+        let asset = &imported["results"][0]["asset"];
+        assert!(!asset.is_null(), "{imported}");
+        m3_ok(m3_write(
+            state,
+            "image.prepare",
+            json!({"imageAssetId":asset["id"],"expectedVersion":asset["version"],"crop":null,"masks":[],"retainOriginal":true}),
+        ))
+    }
+
+    fn m3_consent(asset: &Value) -> Value {
+        json!({"preparedHash":asset["preparedHash"],"confirmed":true,"noticeVersion":NOTICE_VERSION})
+    }
+
+    fn m3_start(asset: &Value, provider: &str, force: bool) -> Value {
+        json!({"images":[{"imageAssetId":asset["id"],"preparedHash":asset["preparedHash"]}],
+            "provider":provider,"promptVersion":IMPORT_PROMPT,"uploadConsent":[m3_consent(asset)],
+            "forceNew":force,"reason":force.then_some("重核截图")})
+    }
+
+    fn m3_status(state: &AppState, id: &Value) -> Value {
+        m3_ok(m3_read(
+            state,
+            "recognition.status",
+            json!({"jobId":id,"statusFilter":[],"page":{"limit":10,"cursor":null}}),
+        ))
+    }
+
+    fn m3_wait(state: &AppState, id: &Value, condition: impl Fn(&Value) -> bool) -> Value {
+        let start = std::time::Instant::now();
+        loop {
+            let job = m3_status(state, id);
+            if condition(&job) {
+                return job;
+            }
+            assert!(
+                start.elapsed() < std::time::Duration::from_secs(5),
+                "unexpected job: {job}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    fn m3_candidates(state: &AppState, job_id: &Value) -> Vec<Value> {
+        m3_ok(m3_read(
+            state,
+            "candidate.list",
+            json!({"jobId":job_id,"page":{"limit":100,"cursor":null}}),
+        ))["items"]
+            .as_array()
+            .unwrap()
+            .clone()
+    }
+
+    fn m3_fixture() -> Value {
+        crate::candidate_schema::tests::fixture_candidate()
+    }
+
+    fn m3_save_secret(state: &AppState) {
+        m3_ok(m3_write(
+            state,
+            "settings.saveSecret",
+            json!({"action":"save","expectedVersion":0,
+            "persistence":"encrypted","secret":"offline-test-key"}),
+        ));
+    }
+
+    struct M3Http<F>(F);
+
+    impl<F> crate::provider_transport::HttpTransport for M3Http<F>
+    where
+        F: Fn(&Value) -> (u16, Option<&'static str>, Value) + Send + Sync,
+    {
+        fn post(
+            &self,
+            key: &str,
+            body: &Value,
+        ) -> Result<crate::provider_transport::HttpResponse, AppError> {
+            assert_eq!(key, "offline-test-key");
+            assert!(body["messages"][0]["content"]
+                .as_str()
+                .unwrap()
+                .contains("本次识别可包含0到100笔独立交易"));
+            assert!(body["messages"][1]["content"][1]["image_url"]["url"]
+                .as_str()
+                .unwrap()
+                .starts_with("data:image/png;base64,"));
+            let (status, after, output) = (self.0)(body);
+            crate::provider_transport::HttpTransport::post(
+                &crate::provider_transport::tests::MockHttp(
+                    status,
+                    after,
+                    crate::provider_transport::tests::response("deepseek-flash", output),
+                ),
+                key,
+                body,
+            )
+        }
+    }
+
+    fn m3_transport(
+        state: &mut AppState,
+        f: impl Fn(&Value) -> (u16, Option<&'static str>, Value) + Send + Sync + 'static,
+        backoff: i64,
+    ) {
+        state.recognition = Arc::new(RecognitionService::new(
+            Box::new(M3Http(f)),
+            [backoff, backoff],
+        ));
+        m3_save_secret(state);
+    }
+
+    fn m3_item(candidate: &Value) -> Value {
+        json!({"id":candidate["id"],"expectedVersion":candidate["version"],"confirmation":{
+            "amount":true,"date":true,"name":true,"category":true,
+            "confirmedVersion":candidate["version"],"reviewDigest":candidate["reviewDigest"]}})
+    }
+
+    fn m3_single(candidate: &Value) -> Value {
+        let mut item = m3_item(candidate);
+        item["mode"] = json!("single");
+        item
+    }
+
+    fn m3_sql(state: &AppState, sql: &str) -> i64 {
+        state
+            .ledger
+            .lock()
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .import_context(false)
+            .unwrap()
+            .db
+            .query_row(sql, [], |r| r.get(0))
+            .unwrap()
+    }
+
+    #[test]
+    fn m3_queue_checks_consent_hash_reuses_and_honors_backoff() {
+        use std::sync::atomic::AtomicUsize;
+        let dir = TestDir::new();
+        let mut state = test_state(&dir);
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let counter = attempts.clone();
+        m3_transport(
+            &mut state,
+            move |_| {
+                let attempt = counter.fetch_add(1, Ordering::SeqCst);
+                if attempt < 2 {
+                    (429, Some("0"), Value::Null)
+                } else {
+                    (200, None, m3_fixture())
+                }
+            },
+            180,
+        );
+        let asset = m3_prepared(&state, &dir);
+        let mut input = m3_start(&asset, "deepseek", false);
+        input["uploadConsent"][0]["preparedHash"] = json!("0".repeat(64));
+        assert_eq!(
+            m3_write(&state, "recognition.start", input)["error"]["code"],
+            "CONSENT_REQUIRED"
+        );
+        assert_eq!(attempts.load(Ordering::SeqCst), 0);
+        let input = m3_start(&asset, "deepseek", false);
+        let started = m3_ok(m3_write(&state, "recognition.start", input.clone()));
+        let job_id = &started["createdIds"][0];
+        assert_eq!(started["jobs"][0]["status"], "queued");
+        let backoff = m3_wait(&state, job_id, |j| {
+            j["status"] == "queued" && j["errorCode"] == "PROVIDER_RATE_LIMIT"
+        });
+        assert!(backoff["nextAttemptAt"].as_str().is_some());
+        assert_eq!(backoff["attempt"], 1);
+        let reused = m3_ok(m3_write(&state, "recognition.start", input));
+        assert_eq!(reused["reusedIds"], json!([job_id]));
+        assert_eq!(
+            m3_wait(&state, job_id, |j| j["status"] == "completed")["totalAttempts"],
+            3
+        );
+        let items = m3_candidates(&state, job_id);
+        assert_eq!(items[0]["current"]["amountFen"], 3742);
+        assert_eq!(items[0]["current"]["occurredDate"], "2026-08-19");
+        assert_eq!(items[0]["blocking"], false);
+        let forced = m3_ok(m3_write(
+            &state,
+            "recognition.start",
+            m3_start(&asset, "deepseek", true),
+        ));
+        let forced_id = &forced["createdIds"][0];
+        assert_ne!(forced_id, job_id);
+        m3_wait(&state, forced_id, |j| j["status"] == "completed");
+        let other = &m3_candidates(&state, forced_id)[0];
+        assert!(other["duplicateMatches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["basis"] == "exact_hash"));
+        assert!(other["duplicateMatches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["basis"] == "amount_date_name_or_merchant"));
+        assert!(other["blockingReasons"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("DUPLICATE_UNRESOLVED")));
+        assert_eq!(m3_sql(&state, r#"SELECT count(*) FROM "transaction""#), 0);
+        let first_page = m3_ok(m3_read(
+            &state,
+            "recognition.status",
+            json!({"jobId":null,"statusFilter":["completed"],"page":{"limit":1,"cursor":null}}),
+        ));
+        assert_eq!(first_page["counts"]["completed"], 2);
+        let next = first_page["nextCursor"].clone();
+        let second = m3_ok(m3_read(
+            &state,
+            "recognition.status",
+            json!({"jobId":null,"statusFilter":["completed"],"page":{"limit":1,"cursor":next}}),
+        ));
+        assert_eq!(second["items"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            m3_read(
+                &state,
+                "recognition.status",
+                json!({"jobId":null,"statusFilter":[],"page":{"limit":1,"cursor":next}})
+            )["error"]["code"],
+            "SNAPSHOT_STALE"
+        );
+    }
+
+    #[test]
+    fn m3_cancel_replay_cannot_abort_new_generation_or_publish_old_results() {
+        let dir = TestDir::new();
+        let mut state = test_state(&dir);
+        let (entered, arrivals) = std::sync::mpsc::channel();
+        let (release, gates) = std::sync::mpsc::channel();
+        let gates = Mutex::new(gates);
+        let count = std::sync::atomic::AtomicUsize::new(0);
+        m3_transport(
+            &mut state,
+            move |_| {
+                let n = count.fetch_add(1, Ordering::SeqCst);
+                entered.send(n).unwrap();
+                gates
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .unwrap();
+                let mut fixture = m3_fixture();
+                if n == 0 {
+                    fixture["candidates"][0]["name"] = json!("旧请求");
+                }
+                (200, None, fixture)
+            },
+            10,
+        );
+        let asset = m3_prepared(&state, &dir);
+        let started = m3_ok(m3_write(
+            &state,
+            "recognition.start",
+            m3_start(&asset, "deepseek", false),
+        ));
+        let id = &started["createdIds"][0];
+        let timeout = std::time::Duration::from_secs(5);
+        assert_eq!(arrivals.recv_timeout(timeout).unwrap(), 0);
+        let original = m3_status(&state, id);
+        let cid = recognition::uuid();
+        let cancel_input = json!({"jobId":id,"expectedVersion":original["version"]});
+        let cancelled = m3_ok(mutation(
+            &state,
+            "recognition.cancel",
+            &epoch(&state),
+            cancel_input.clone(),
+            &cid,
+        ));
+        assert_eq!(cancelled["status"], "cancelled");
+        let retry = m3_ok(m3_write(
+            &state,
+            "recognition.retry",
+            json!({"jobId":id,"expectedVersion":cancelled["version"],
+            "uploadConsent":m3_consent(&asset),"possibleChargeAccepted":true}),
+        ));
+        assert_eq!(retry["generation"], 3);
+        release.send(()).unwrap();
+        assert_eq!(arrivals.recv_timeout(timeout).unwrap(), 1);
+        let replay = m3_ok(mutation(
+            &state,
+            "recognition.cancel",
+            &epoch(&state),
+            cancel_input,
+            &cid,
+        ));
+        assert_eq!(replay, cancelled);
+        assert_eq!(m3_status(&state, id)["status"], "processing");
+        release.send(()).unwrap();
+        assert_eq!(
+            m3_wait(&state, id, |j| j["status"] == "completed")["candidateCount"],
+            1
+        );
+        assert_eq!(m3_candidates(&state, id)[0]["current"]["name"], "燕麦饼干");
+    }
+
+    #[test]
+    fn m3_recovery_requires_resume_and_does_not_dispatch_on_startup() {
+        let dir = TestDir::new();
+        let state = test_state(&dir);
+        let asset = m3_prepared(&state, &dir);
+        let layout = state.layout.clone().unwrap();
+        let (pending, interrupted) = {
+            let mut locked = state.ledger.lock().unwrap();
+            let ledger = locked.as_mut().unwrap();
+            let started = state
+                .recognition
+                .mutate(
+                    ledger,
+                    &state.secrets,
+                    "recognition.start",
+                    &m3_start(&asset, "mock", true),
+                    &recognition::uuid(),
+                )
+                .unwrap();
+            let other = state
+                .recognition
+                .mutate(
+                    ledger,
+                    &state.secrets,
+                    "recognition.start",
+                    &m3_start(&asset, "mock", true),
+                    &recognition::uuid(),
+                )
+                .unwrap();
+            let pending = started["createdIds"][0].clone();
+            let interrupted = other["createdIds"][0].clone();
+            ledger.import_context(true).unwrap().db.execute(
+                "UPDATE import_job SET status='processing',request_id=?,started_at=?,attempt=1,total_attempts=1 WHERE id=?",
+                rusqlite::params![recognition::uuid(),crate::ledger::now_iso(),interrupted.as_str()]).unwrap();
+            (pending, interrupted)
+        };
+        drop(state);
+        let state = AppState::from_layout(Some(layout));
+        let processing = m3_status(&state, &interrupted);
+        let queued = m3_status(&state, &pending);
+        assert_eq!(processing["status"], "failed");
+        assert_eq!(processing["errorCode"], "INTERRUPTED");
+        assert_eq!(processing["needsConsent"], true);
+        assert_eq!(processing["generation"], 2);
+        assert_eq!(queued["status"], "queued");
+        assert_eq!(queued["needsConsent"], true);
+        assert_eq!(queued["attempt"], 0);
+        m3_ok(m3_write(
+            &state,
+            "recognition.resume",
+            json!({"jobId":pending,"expectedVersion":queued["version"],
+            "uploadConsent":m3_consent(&asset),"possibleChargeAccepted":true}),
+        ));
+        m3_wait(&state, &pending, |j| j["status"] == "completed");
+        let candidates = m3_candidates(&state, &pending);
+        assert_eq!(candidates.len(), 2);
+        assert_eq!(candidates[0]["current"]["amountFen"], 1800);
+        assert_eq!(candidates[0]["current"]["occurredDate"], Value::Null);
+        assert_eq!(candidates[0]["current"]["occurredTime"], Value::Null);
+        assert!(candidates[0]["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w["code"] == "DATE_UNCERTAIN"));
+    }
+
+    fn m3_edit(state: &AppState, candidate: &Value, patch: Value) -> Value {
+        m3_ok(m3_write(
+            state,
+            "candidate.update",
+            json!({"id":candidate["id"],"expectedVersion":candidate["version"],
+            "action":"edit","reason":"核对原图","patch":patch}),
+        ))
+    }
+
+    fn m3_reject(state: &AppState, candidate: &Value) -> Value {
+        m3_ok(m3_write(
+            state,
+            "candidate.reject",
+            json!({"id":candidate["id"],"expectedVersion":candidate["version"],"reason":"核对原图后排除"}),
+        ))
+    }
+
+    fn m3_resolve(state: &AppState, c: &Value, action: &str, extra: Value) -> Value {
+        let mut input = json!({"id":c["id"],"expectedVersion":c["version"],"reviewDigest":c["reviewDigest"],"action":action,"reason":"核对原图"});
+        input
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        m3_write(state, "candidate.update", input)
+    }
+
+    #[test]
+    fn m3_review_lifecycle_warnings_and_default_exclusion() {
+        let dir = TestDir::new();
+        let mut state = test_state(&dir);
+        m3_transport(
+            &mut state,
+            |_| {
+                let mut fixture = m3_fixture();
+                let mut refund = fixture["candidates"][0].clone();
+                refund["amountBasis"] = json!("line_payment");
+                refund["transactionKind"] = json!("refund");
+                refund["amountFen"] = json!(99);
+                refund["evidence"][0]["text"] = json!("优惠 -¥0.99");
+                fixture["candidates"].as_array_mut().unwrap().push(refund);
+                (200, None, fixture)
+            },
+            20,
+        );
+        let asset = m3_prepared(&state, &dir);
+        let started = m3_ok(m3_write(
+            &state,
+            "recognition.start",
+            m3_start(&asset, "deepseek", false),
+        ));
+        let id = &started["createdIds"][0];
+        m3_wait(&state, id, |j| j["status"] == "completed");
+        let candidates = m3_candidates(&state, id);
+        let (total, refund) = (&candidates[0], &candidates[1]);
+        assert!(total["blockingReasons"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("TOTAL_DETAIL_AMBIGUOUS")));
+        assert_eq!(refund["excludedByDefault"], true);
+        assert_eq!(refund["current"]["amountFen"], Value::Null);
+        assert!(refund["blockingReasons"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("NON_EXPENSE")));
+        let refund = m3_edit(&state, refund, json!({"amountFen":99}));
+        assert_eq!(
+            m3_write(&state, "candidate.approve", m3_single(&refund))["error"]["code"],
+            "NON_EXPENSE"
+        );
+        let reason = json!({"id":refund["id"],"expectedVersion":refund["version"]});
+        let deletion = recognition::uuid();
+        let deleted = m3_ok(mutation(
+            &state,
+            "candidate.delete",
+            &epoch(&state),
+            reason.clone(),
+            &deletion,
+        ));
+        assert_eq!(deleted["candidate"]["reviewState"], "deleted");
+        let replay = m3_ok(mutation(
+            &state,
+            "candidate.delete",
+            &epoch(&state),
+            reason,
+            &deletion,
+        ));
+        assert_eq!(replay["replayed"], true);
+        assert_eq!(replay["committedRevision"], deleted["committedRevision"]);
+        let filtered = m3_ok(m3_read(
+            &state,
+            "candidate.list",
+            json!({"jobId":id,"reviewStates":["deleted"],"page":{"cursor":null,"limit":10}}),
+        ));
+        assert_eq!(filtered["counts"]["deleted"], 1);
+        assert_eq!(filtered["items"][0]["id"], refund["id"]);
+        let restored = m3_ok(m3_write(
+            &state,
+            "candidate.restore",
+            json!({"id":refund["id"],"expectedVersion":deleted["candidate"]["version"]}),
+        ));
+        assert_eq!(restored["candidate"]["reviewState"], "pending_review");
+        let rejected = m3_reject(&state, &restored["candidate"]);
+        let reopened = m3_ok(m3_write(
+            &state,
+            "candidate.update",
+            json!({"id":rejected["id"],"expectedVersion":rejected["version"],"action":"reopen","reason":"重新核对"}),
+        ));
+        assert_eq!(reopened["reviewState"], "pending_review");
+        m3_reject(&state, &reopened);
+        assert_eq!(
+            m3_resolve(
+                &state,
+                total,
+                "resolve_warning",
+                json!({"warningCode":"TOTAL_DETAIL_AMBIGUOUS","field":"amountBasis"})
+            )["error"]["code"],
+            "REVIEW_STALE"
+        );
+        let total = &m3_candidates(&state, id)[0];
+        let resolved = m3_ok(m3_resolve(
+            &state,
+            total,
+            "resolve_warning",
+            json!({"warningCode":"TOTAL_DETAIL_AMBIGUOUS","field":"amountBasis"}),
+        ));
+        assert_eq!(resolved["blocking"], false);
+        assert_eq!(
+            resolved["resolvedWarnings"],
+            json!(["TOTAL_DETAIL_AMBIGUOUS:amountBasis"])
+        );
+        let preview = m3_ok(m3_read(
+            &state,
+            "candidate.approve",
+            json!({"mode":"preview","items":[m3_item(&resolved)]}),
+        ));
+        assert_eq!(preview["count"], 0);
+        assert_eq!(
+            preview["excluded"][0]["reasons"],
+            json!(["REVIEW_INCOMPLETE"])
+        );
+        assert_eq!(m3_sql(&state, r#"SELECT count(*) FROM "transaction""#), 0);
+        assert_eq!(
+            m3_sql(&state, "SELECT count(*) FROM candidate_lifecycle_event"),
+            2
+        );
+    }
+
+    #[test]
+    fn m3_distinct_resolution_and_concurrent_single_approval_are_audited() {
+        let dir = TestDir::new();
+        let mut state = test_state(&dir);
+        m3_transport(&mut state, |_| (200, None, m3_fixture()), 10);
+        let asset = m3_prepared(&state, &dir);
+        let started = m3_ok(m3_write(
+            &state,
+            "recognition.start",
+            m3_start(&asset, "deepseek", false),
+        ));
+        let first = &started["createdIds"][0];
+        m3_wait(&state, first, |j| j["status"] == "completed");
+        let started = m3_ok(m3_write(
+            &state,
+            "recognition.start",
+            m3_start(&asset, "deepseek", true),
+        ));
+        let other = &started["createdIds"][0];
+        m3_wait(&state, other, |j| j["status"] == "completed");
+        let c = &m3_candidates(&state, first)[0];
+        assert_eq!(
+            m3_write(&state, "candidate.approve", m3_single(c))["error"]["code"],
+            "DUPLICATE_UNRESOLVED"
+        );
+        let flagged = m3_ok(m3_resolve(
+            &state,
+            c,
+            "resolve_duplicate",
+            json!({"duplicateResolution":"duplicate"}),
+        ));
+        assert_eq!(flagged["blocking"], true);
+        let distinct = m3_ok(m3_resolve(
+            &state,
+            &flagged,
+            "resolve_duplicate",
+            json!({"duplicateResolution":"distinct"}),
+        ));
+        assert_eq!(distinct["blocking"], false);
+        assert!(distinct["duplicateDetails"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["name"] == "燕麦饼干"));
+        let input = m3_single(&distinct);
+        let missing = m3_read(&state, "candidate.approve", input.clone());
+        assert_eq!(
+            missing["error"]["fieldErrors"][0]["code"],
+            "MUTATION_ID_REQUIRED"
+        );
+        let a = recognition::uuid();
+        let b = recognition::uuid();
+        let current_epoch = epoch(&state);
+        let (left, right) = std::thread::scope(|threads| {
+            let left = threads.spawn(|| {
+                mutation(
+                    &state,
+                    "candidate.approve",
+                    &current_epoch,
+                    input.clone(),
+                    &a,
+                )
+            });
+            let right = threads.spawn(|| {
+                mutation(
+                    &state,
+                    "candidate.approve",
+                    &current_epoch,
+                    input.clone(),
+                    &b,
+                )
+            });
+            (left.join().unwrap(), right.join().unwrap())
+        });
+        assert_eq!(left["ok"], true, "{left}");
+        assert_eq!(right["ok"], true, "{right}");
+        let (posted, repeated, mutation_id) = if left["data"]["alreadyApproved"] == false {
+            (&left, &right, &a)
+        } else {
+            (&right, &left, &b)
+        };
+        assert_eq!(repeated["data"]["alreadyApproved"], true);
+        assert_eq!(posted["dataRevision"], repeated["dataRevision"]);
+        assert_eq!(
+            posted["data"]["transactions"],
+            repeated["data"]["transactions"]
+        );
+        let replay = mutation(
+            &state,
+            "candidate.approve",
+            &current_epoch,
+            input.clone(),
+            mutation_id,
+        );
+        assert_eq!(replay["data"]["replayed"], true);
+        assert_eq!(replay["dataRevision"], posted["dataRevision"]);
+        let mut altered = input;
+        altered["confirmation"]["amount"] = json!(false);
+        assert_eq!(
+            mutation(
+                &state,
+                "candidate.approve",
+                &current_epoch,
+                altered,
+                mutation_id
+            )["error"]["code"],
+            "IDEMPOTENCY_CONFLICT"
+        );
+        assert_eq!(
+            m3_sql(
+                &state,
+                r#"SELECT count(*) FROM "transaction" WHERE source='ai' AND source_candidate_id=review_candidate_id"#
+            ),
+            1
+        );
+        assert_eq!(m3_sql(&state, "SELECT count(*) FROM review_posting"), 1);
+        assert_eq!(m3_sql(&state,"SELECT count(*) FROM review_event WHERE action='approve' AND json_extract(after_json,'$.confirmation.amount')=1 AND json_extract(after_json,'$.confirmation.date')=1 AND json_extract(after_json,'$.confirmation.name')=1 AND json_extract(after_json,'$.confirmation.category')=1"),1);
+        assert_eq!(
+            m3_sql(
+                &state,
+                "SELECT count(*) FROM achievement_unlock WHERE achievement_id='ai_first'"
+            ),
+            1
+        );
+        let other = &m3_candidates(&state, other)[0];
+        assert!(other["duplicateMatches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["targetType"] == "transaction"));
+        assert_eq!(other["reviewState"], "pending_review");
+    }
+
+    #[test]
+    fn m3_batch_preview_attachment_fence_rollback_and_activity_freeze() {
+        let dir = TestDir::new();
+        let mut state = test_state(&dir);
+        m3_transport(
+            &mut state,
+            |_| {
+                let mut fixture = m3_fixture();
+                fixture["candidates"][0]["amountBasis"] = json!("line_payment");
+                let mut second = fixture["candidates"][0].clone();
+                second["name"] = json!("茶叶");
+                second["evidence"][2]["text"] = json!("茶叶");
+                fixture["candidates"].as_array_mut().unwrap().push(second);
+                (200, None, fixture)
+            },
+            10,
+        );
+        let asset = m3_prepared(&state, &dir);
+        let started = m3_ok(m3_write(
+            &state,
+            "recognition.start",
+            m3_start(&asset, "deepseek", false),
+        ));
+        let id = &started["createdIds"][0];
+        m3_wait(&state, id, |j| j["status"] == "completed");
+        m3_ok(m3_write(
+            &state,
+            "review.activity",
+            json!({"jobId":id,"event":"blur"}),
+        ));
+        let record = |activity: &mut ReviewActivityService, event: &str, now| {
+            let mut ledger = state.ledger.lock().unwrap();
+            activity
+                .record(
+                    ledger.as_mut().unwrap(),
+                    &json!({"jobId":id,"event":event}),
+                    now,
+                )
+                .unwrap();
+        };
+        let mut activity = ReviewActivityService::default();
+        record(&mut activity, "focus", 1000);
+        record(&mut activity, "interaction", 82_000);
+        record(&mut activity, "blur", 84_000);
+        record(&mut activity, "focus", 90_000);
+        let mut restarted = ReviewActivityService::default();
+        record(&mut restarted, "interaction", 200_000);
+        record(&mut restarted, "cancel", 201_000);
+        let pre = m3_ok(m3_read(&state, "review.metrics", json!({"jobId":id})));
+        assert_eq!(pre["activeMs"], 63_000);
+        assert_eq!(pre["incompleteSessions"], 1);
+        assert_eq!(pre["sessions"][0]["cancelled"], 1);
+        let candidates = m3_candidates(&state, id);
+        let preview = |items: &[Value]| {
+            let items = items.iter().map(m3_item).collect::<Vec<_>>();
+            m3_ok(m3_read(
+                &state,
+                "candidate.approve",
+                json!({"mode":"preview","items":items}),
+            ))
+        };
+        let old = preview(&candidates);
+        assert_eq!(old["totalFen"], "7484");
+        let revised = m3_edit(&state, &candidates[0], json!({"name":"燕麦饼干（已核对）"}));
+        let stale = m3_write(
+            &state,
+            "candidate.approve",
+            json!({"mode":"commit","previewToken":old["previewToken"]}),
+        );
+        assert_eq!(stale["error"]["code"], "REVIEW_STALE");
+        let candidates = m3_candidates(&state, id);
+        assert_eq!(candidates[0]["id"], revised["id"]);
+        let current = preview(&candidates);
+        let token = current["previewToken"].as_str().unwrap();
+        assert_eq!(
+            m3_write(
+                &state,
+                "candidate.approve",
+                json!({"mode":"commit","previewToken":format!("z{token}")})
+            )["error"]["code"],
+            "PAYLOAD_INVALID"
+        );
+        let test_sql = |sql: &str| {
+            state
+                .ledger
+                .lock()
+                .unwrap()
+                .as_mut()
+                .unwrap()
+                .import_context(true)
+                .unwrap()
+                .db
+                .execute_batch(sql)
+                .unwrap()
+        };
+        let path = {
+            let mut ledger = state.ledger.lock().unwrap();
+            ledger
+                .as_mut()
+                .unwrap()
+                .import_context(false)
+                .unwrap()
+                .directory
+                .join(format!("{}-prepared.png", asset["id"].as_str().unwrap()))
+        };
+        let bytes = std::fs::read(&path).unwrap();
+        std::fs::write(&path, b"altered").unwrap();
+        assert_eq!(
+            m3_write(
+                &state,
+                "candidate.approve",
+                json!({"mode":"commit","previewToken":token})
+            )["error"]["code"],
+            "HASH_MISMATCH"
+        );
+        std::fs::write(path, bytes).unwrap();
+        test_sql(
+            r#"CREATE TRIGGER m3_post_error BEFORE INSERT ON "transaction" WHEN NEW.name='茶叶' BEGIN SELECT RAISE(ABORT,'test-only'); END;"#,
+        );
+        assert_eq!(
+            m3_write(
+                &state,
+                "candidate.approve",
+                json!({"mode":"commit","previewToken":token})
+            )["error"]["code"],
+            "INTEGRITY_ERROR"
+        );
+        assert_eq!(m3_sql(&state, r#"SELECT count(*) FROM "transaction""#), 0);
+        assert_eq!(m3_sql(&state, "SELECT count(*) FROM review_posting"), 0);
+        assert_eq!(
+            m3_sql(
+                &state,
+                "SELECT count(*) FROM review_event WHERE action='approve'"
+            ),
+            0
+        );
+        assert_eq!(
+            m3_sql(
+                &state,
+                "SELECT count(*) FROM mutation_receipt WHERE operation='candidate.approve'"
+            ),
+            0
+        );
+        test_sql("DROP TRIGGER m3_post_error");
+        let result = m3_ok(m3_write(
+            &state,
+            "candidate.approve",
+            json!({"mode":"commit","previewToken":token}),
+        ));
+        assert_eq!(result["count"], 2);
+        assert_eq!(result["totalFen"], "7484");
+        assert_eq!(m3_sql(&state, "SELECT count(*) FROM review_posting"), 2);
+        record(&mut restarted, "focus", 300_000);
+        record(&mut restarted, "interaction", 350_000);
+        let after = m3_ok(m3_read(&state, "review.metrics", json!({"jobId":id})));
+        assert_eq!(after["activeMs"], 63_000);
+        assert_eq!(after["completedSessions"], 1);
+        assert_eq!(after["sessions"][0]["substantiveEdits"], 1);
+        assert_eq!(after["sessions"][0]["byField"]["name"], 1);
+    }
+
+    #[test]
+    fn m3_timeout_retries_three_times_and_failed_jobs_never_enter_statistics() {
+        struct TimeoutHttp;
+        impl crate::provider_transport::HttpTransport for TimeoutHttp {
+            fn post(
+                &self,
+                _: &str,
+                _: &Value,
+            ) -> Result<crate::provider_transport::HttpResponse, AppError> {
+                Err(AppError::new("REQUEST_TIMEOUT"))
+            }
+        }
+        let dir = TestDir::new();
+        let mut state = test_state(&dir);
+        state.recognition = Arc::new(RecognitionService::new(Box::new(TimeoutHttp), [20, 40]));
+        m3_save_secret(&state);
+        let asset = m3_prepared(&state, &dir);
+        let started = m3_ok(m3_write(
+            &state,
+            "recognition.start",
+            m3_start(&asset, "deepseek", false),
+        ));
+        let id = &started["createdIds"][0];
+        let failed = m3_wait(&state, id, |j| j["status"] == "failed");
+        assert_eq!(failed["errorCode"], "REQUEST_TIMEOUT");
+        assert_eq!(failed["attempt"], 3);
+        assert_eq!(failed["totalAttempts"], 3);
+        assert_eq!(failed["nextAttemptAt"], Value::Null);
+        assert!(m3_candidates(&state, id).is_empty());
+        let stats = m3_ok(m3_read(
+            &state,
+            "statistics.summary",
+            json!({"period":"month","anchorDate":"2026-08-19","categoryIds":[],"snapshotRevision":null}),
+        ));
+        assert_eq!(stats["totalFen"], "0");
     }
 }

@@ -1122,6 +1122,7 @@ impl ImageService {
     }
 
     #[cfg(test)]
+    #[cfg(test)]
     fn read_prepared(
         &self,
         ledger: &mut LedgerStore,
@@ -1129,11 +1130,21 @@ impl ImageService {
         hash: &str,
     ) -> Result<Vec<u8>, AppError> {
         let ctx = ledger.import_context(false)?;
-        let row = asset(ctx.db, ctx.ledger_id, id, false)?;
+        Self::read_prepared_in(ctx.db, ctx.ledger_id, ctx.directory, id, hash)
+    }
+
+    pub(crate) fn read_prepared_in(
+        db: &Connection,
+        ledger_id: &str,
+        directory: &Path,
+        id: &str,
+        hash: &str,
+    ) -> Result<Vec<u8>, AppError> {
+        let row = asset(db, ledger_id, id, false)?;
         if row.prepared_ref.is_none() || row.prepared_hash.as_deref() != Some(hash) {
             return Err(error("IMAGE_NOT_PREPARED"));
         }
-        row.checked_bytes(ctx.directory, Variant::Prepared)
+        row.checked_bytes(directory, Variant::Prepared)
     }
 
     pub(crate) fn delete(

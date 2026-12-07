@@ -1,4 +1,24 @@
-use super::canonical::hash_payload;
+pub(crate) fn hash_payload(value: &Value) -> String {
+    super::canonical::hash_payload(value)
+}
+pub(crate) fn review_name_key(value: &str) -> String {
+    super::validation::normalize_name_key(value)
+}
+
+pub(crate) fn review_text(value: &Value, max: usize) -> Result<String, &'static str> {
+    super::validation::text(value, max, false, false).map(Option::unwrap_or_default)
+}
+
+pub(crate) fn map_posted_transaction(row: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
+    service::transaction_view(row)
+}
+
+pub(crate) fn valid_review_date(date: &Value, precision: &Value, time: &Value) -> bool {
+    date.as_str().is_some_and(transaction_date)
+        && precision
+            .as_str()
+            .is_some_and(|p| precision_consistent(p, time.as_str()))
+}
 use super::categories::SYSTEM_CATEGORIES;
 use super::query;
 use super::service;
@@ -233,6 +253,10 @@ impl LedgerStore {
             epoch: &self.epoch,
             directory: &self.attachments,
         })
+    }
+
+    pub(crate) fn settle_review_achievements(&mut self) {
+        achievements::settle_achievements_after_success(self.read_context());
     }
 
     pub(crate) fn assert_writable(&self) -> Result<(), AppError> {

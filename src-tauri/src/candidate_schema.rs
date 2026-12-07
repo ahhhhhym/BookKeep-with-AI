@@ -449,6 +449,12 @@ pub(crate) fn parse_candidate_output(raw: Value) -> Result<CandidateOutput, Vec<
     }
     let mut candidates = root["candidates"].as_array().unwrap().clone();
     for proposal in &mut candidates {
+        // JSON numbers have one numeric type on the Electron side.
+        if let Some(amount) =
+            safe_integer(&proposal["amountFen"], -MAX_SAFE_INTEGER, MAX_SAFE_INTEGER)
+        {
+            proposal["amountFen"] = json!(amount);
+        }
         let mut seen = Vec::new();
         proposal["missingFields"]
             .as_array_mut()
@@ -468,7 +474,11 @@ pub(crate) fn parse_candidate_output(raw: Value) -> Result<CandidateOutput, Vec<
     })
 }
 
-fn evidence_covers(proposal: &Value, field: &str, matches: impl Fn(&str) -> bool) -> bool {
+pub(crate) fn evidence_covers(
+    proposal: &Value,
+    field: &str,
+    matches: impl Fn(&str) -> bool,
+) -> bool {
     proposal["evidence"].as_array().unwrap().iter().any(|v| {
         v["field"] == field
             && v["text"].as_str().is_some_and(|text| {
@@ -480,7 +490,7 @@ fn evidence_covers(proposal: &Value, field: &str, matches: impl Fn(&str) -> bool
     })
 }
 
-fn has_time_evidence(proposal: &Value) -> bool {
+pub(crate) fn has_time_evidence(proposal: &Value) -> bool {
     let Some(time) = proposal["occurredTime"].as_str() else {
         return false;
     };

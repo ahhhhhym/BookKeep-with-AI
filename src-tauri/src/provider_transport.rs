@@ -6,8 +6,56 @@ use crate::ledger::{iso_utc, now_millis};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::Serialize;
 use serde_json::{json, Value};
+use std::future::{poll_fn, Future};
 use std::io::{self, Read};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Mutex,
+};
+use std::task::{Poll, Waker};
 use std::time::Duration;
+
+#[derive(Default)]
+pub(crate) struct Cancellation {
+    cancelled: AtomicBool,
+    waker: Mutex<Option<Waker>>,
+}
+
+impl Cancellation {
+    pub(crate) fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+        if let Ok(mut slot) = self.waker.lock() {
+            if let Some(waker) = slot.take() {
+                waker.wake();
+            }
+        }
+    }
+
+    pub(crate) fn check(&self) -> Result<(), AppError> {
+        if self.cancelled.load(Ordering::Acquire) {
+            Err(AppError::new("CANCELLED"))
+        } else {
+            Ok(())
+        }
+    }
+
+    async fn interrupt<T>(
+        &self,
+        future: impl Future<Output = Result<T, AppError>>,
+    ) -> Result<T, AppError> {
+        let mut future = std::pin::pin!(future);
+        poll_fn(|cx| {
+            if let Ok(mut slot) = self.waker.lock() {
+                *slot = Some(cx.waker().clone());
+            }
+            if let Err(error) = self.check() {
+                return Poll::Ready(Err(error));
+            }
+            future.as_mut().poll(cx)
+        })
+        .await
+    }
+}
 
 pub(crate) const ENDPOINT: &str = DEEPSEEK_ENDPOINT;
 pub(crate) const MAX_RESPONSE: usize = 1024 * 1024;
@@ -21,11 +69,69 @@ pub(crate) struct HttpResponse {
 
 pub(crate) trait HttpTransport: Send + Sync {
     fn post(&self, key: &str, body: &Value) -> Result<HttpResponse, AppError>;
+    fn post_cancellable(
+        &self,
+        key: &str,
+        body: &Value,
+        signal: &Cancellation,
+    ) -> Result<HttpResponse, AppError> {
+        signal.check()?;
+        self.post(key, body)
+    }
 }
 
 pub(crate) struct ReqwestTransport;
 
 impl HttpTransport for ReqwestTransport {
+    fn post_cancellable(
+        &self,
+        key: &str,
+        body: &Value,
+        signal: &Cancellation,
+    ) -> Result<HttpResponse, AppError> {
+        let map_error = |e: reqwest::Error| network_error(e.is_timeout());
+        let result = tauri::async_runtime::block_on(signal.interrupt(async {
+            let mut response = reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .https_only(true)
+                .timeout(Duration::from_secs(90))
+                .build()
+                .map_err(map_error)?
+                .post(ENDPOINT)
+                .bearer_auth(key)
+                .json(body)
+                .send()
+                .await
+                .map_err(map_error)?;
+            let status = response.status().as_u16();
+            let retry_after = response
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned);
+            let mut bytes = Vec::new();
+            if (200..300).contains(&status) {
+                while let Some(chunk) = response.chunk().await.map_err(map_error)? {
+                    let copy = chunk.len().min(MAX_RESPONSE + 1 - bytes.len());
+                    bytes.extend_from_slice(&chunk[..copy]);
+                    if bytes.len() > MAX_RESPONSE {
+                        break;
+                    }
+                }
+            }
+            Ok((status, retry_after, bytes))
+        }));
+        if let Ok(mut slot) = signal.waker.lock() {
+            *slot = None;
+        }
+        let (status, retry_after, bytes) = result?;
+        Ok(HttpResponse {
+            status,
+            retry_after,
+            body: Box::new(io::Cursor::new(bytes)),
+        })
+    }
+
     fn post(&self, key: &str, body: &Value) -> Result<HttpResponse, AppError> {
         let response = reqwest::blocking::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
@@ -110,6 +216,23 @@ pub(crate) fn request_image_json(
     image_text: Option<&str>,
     metadata: &mut TransportMetadata,
 ) -> Result<CandidateOutput, AppError> {
+    request_image_json_inner(http, key, image, prompt, image_text, metadata, None)
+}
+
+pub(crate) struct ReceiptTransport<'a> {
+    pub signal: &'a Cancellation,
+    pub on_request_sent: &'a dyn Fn() -> Result<(), AppError>,
+}
+
+pub(crate) fn request_image_json_inner(
+    http: &dyn HttpTransport,
+    key: &str,
+    image: &[u8],
+    prompt: &str,
+    image_text: Option<&str>,
+    metadata: &mut TransportMetadata,
+    receipt: Option<ReceiptTransport<'_>>,
+) -> Result<CandidateOutput, AppError> {
     if !(1..=MAX_IMAGE_BYTES).contains(&image.len()) {
         return Err(AppError::new("IMAGE_TOO_LARGE"));
     }
@@ -127,8 +250,21 @@ pub(crate) fn request_image_json(
             {"type":"image_url","image_url":{"url":format!("data:image/png;base64,{}", STANDARD.encode(image)),"detail":"high"}}
         ]}]
     });
-    metadata.request_sent = true;
-    let response = http.post(key, &body)?;
+    let response = if let Some(receipt) = &receipt {
+        receipt.signal.check()?;
+        metadata.request_sent = true;
+        if let Err(error) = (receipt.on_request_sent)() {
+            metadata.request_sent = false;
+            return Err(error);
+        }
+        http.post_cancellable(key, &body, receipt.signal)?
+    } else {
+        metadata.request_sent = true;
+        http.post(key, &body)?
+    };
+    if let Some(receipt) = &receipt {
+        receipt.signal.check()?;
+    }
     if matches!(response.status, 301 | 302 | 303 | 307 | 308) {
         return Err(network_error(false));
     }
@@ -433,5 +569,21 @@ pub(crate) mod tests {
             run(MockHttp(200, None, body)).0.unwrap_err().code(),
             "OUTPUT_SCHEMA_INVALID"
         );
+    }
+
+    #[test]
+    fn cancellation_wakes_a_pending_transport_future_without_network() {
+        let cancellation = std::sync::Arc::new(Cancellation::default());
+        let worker = cancellation.clone();
+        let (seen, polled) = std::sync::mpsc::sync_channel(1);
+        let handle = std::thread::spawn(move || {
+            tauri::async_runtime::block_on(worker.interrupt(async move {
+                seen.send(()).unwrap();
+                std::future::pending::<Result<(), AppError>>().await
+            }))
+        });
+        polled.recv_timeout(Duration::from_secs(5)).unwrap();
+        cancellation.cancel();
+        assert_eq!(handle.join().unwrap().unwrap_err().code(), "CANCELLED");
     }
 }
