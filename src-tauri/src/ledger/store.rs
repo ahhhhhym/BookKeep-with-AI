@@ -1,8 +1,8 @@
 use super::categories::SYSTEM_CATEGORIES;
-use super::now_iso;
 use super::query;
 use super::service;
 use super::validation::{precision_consistent, transaction_date};
+use super::{achievements, now_iso, now_millis};
 use crate::db::active_pointer::{
     read_active_pointer, regular_path, write_active_pointer, ActivePointer, ACTIVE_POINTER_VERSION,
 };
@@ -18,7 +18,16 @@ use crate::paths::StorageLayout;
 use rusqlite::{Connection, TransactionBehavior};
 use serde_json::{json, Value};
 use std::fs;
+use std::path::{Path, PathBuf};
 use uuid::Uuid;
+
+pub(crate) struct LedgerContext<'a> {
+    pub(crate) db: &'a mut Connection,
+    pub(crate) ledger_id: &'a str,
+    pub(crate) epoch: &'a str,
+    pub(crate) now_ms: i64,
+    pub(crate) shell: &'a Path,
+}
 
 pub(crate) struct LedgerStore {
     db: Connection,
@@ -26,10 +35,19 @@ pub(crate) struct LedgerStore {
     epoch: String,
     recovery: Option<&'static str>,
     cursor_key: [u8; 32],
+    shell: PathBuf,
+    clock: fn() -> i64,
 }
 
 impl LedgerStore {
     pub(crate) fn open(layout: &StorageLayout) -> Result<Self, AppError> {
+        Self::open_with_clock(layout, now_millis)
+    }
+
+    pub(super) fn open_with_clock(
+        layout: &StorageLayout,
+        clock: fn() -> i64,
+    ) -> Result<Self, AppError> {
         let generations = layout.data.join("generations");
         for path in [&generations, &layout.backups, &layout.logs, &layout.temp] {
             regular_path(path)?;
@@ -95,13 +113,19 @@ impl LedgerStore {
         let mut cursor_key = [0; 32];
         cursor_key[..16].copy_from_slice(Uuid::new_v4().as_bytes());
         cursor_key[16..].copy_from_slice(Uuid::new_v4().as_bytes());
-        Ok(Self {
+        let mut store = Self {
             db,
             ledger_id,
             epoch: meta.epoch,
             recovery,
             cursor_key,
-        })
+            shell: layout.shell.clone(),
+            clock,
+        };
+        if meta.schema_version >= 4 && store.recovery.is_none() {
+            achievements::settle_achievements_after_success(store.read_context());
+        }
+        Ok(store)
     }
 
     fn create(
@@ -162,6 +186,32 @@ impl LedgerStore {
         service::revision(&self.db, &self.ledger_id)
     }
 
+    pub(crate) fn shell(&self) -> &Path {
+        &self.shell
+    }
+
+    pub(crate) fn read_context(&mut self) -> LedgerContext<'_> {
+        LedgerContext {
+            db: &mut self.db,
+            ledger_id: &self.ledger_id,
+            epoch: &self.epoch,
+            now_ms: (self.clock)(),
+            shell: &self.shell,
+        }
+    }
+
+    pub(crate) fn write_context(&mut self) -> Result<LedgerContext<'_>, AppError> {
+        self.assert_writable()?;
+        Ok(self.read_context())
+    }
+
+    fn assert_writable(&self) -> Result<(), AppError> {
+        match self.recovery {
+            Some(recovery) => Err(reason("RECOVERY_REQUIRED", recovery)),
+            None => Ok(()),
+        }
+    }
+
     pub(crate) fn dispatch(
         &mut self,
         channel: &str,
@@ -197,17 +247,25 @@ impl LedgerStore {
                 &json!(request.payload),
             ),
             _ => {
-                if let Some(recovery) = self.recovery {
-                    return Err(reason("RECOVERY_REQUIRED", recovery));
-                }
+                self.assert_writable()?;
                 let id = request.mutation_id.ok_or_else(AppError::unexpected)?;
-                service::write(
+                let result = service::write(
                     &mut self.db,
                     &self.ledger_id,
                     channel,
                     id,
                     &json!(request.payload),
-                )
+                )?;
+                if matches!(
+                    channel,
+                    "transaction.create"
+                        | "transaction.update"
+                        | "transaction.softDelete"
+                        | "transaction.restore"
+                ) {
+                    achievements::settle_achievements_after_success(self.read_context());
+                }
+                Ok(result)
             }
         }
     }

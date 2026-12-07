@@ -4,7 +4,12 @@ use crate::envelope::{
     AppError, ChannelRule, EnvelopeBase, CANDIDATE_SCHEMA_VERSION, DEEPSEEK_ENDPOINT,
     DEEPSEEK_MODEL, MOCK_MODEL, PROMPT_VERSION,
 };
-use crate::ledger::{store::LedgerStore, validation as ledger_validation};
+use crate::ledger::{
+    achievements::{self, ForegroundClock, ForegroundSample},
+    statistics,
+    store::LedgerStore,
+    validation as ledger_validation,
+};
 use crate::paths::{resolve_storage_layout, StorageLayout};
 use crate::privacy::PRIVACY_VERSION;
 use serde_json::{json, Map, Value};
@@ -22,6 +27,7 @@ pub struct AppState {
     ledger_startup_error: Option<AppError>,
     pub(crate) appearance: Mutex<ThemeSource>,
     close_ready: AtomicBool,
+    foreground_clock: Mutex<ForegroundClock>,
 }
 
 impl AppState {
@@ -48,11 +54,21 @@ impl AppState {
             ledger_startup_error,
             appearance: Mutex::new(appearance.unwrap_or_default()),
             close_ready: AtomicBool::new(false),
+            foreground_clock: Mutex::new(ForegroundClock::default()),
         }
     }
 
     pub fn from_env() -> Self {
         Self::from_layout(resolve_storage_layout().ok())
+    }
+
+    pub(crate) fn sample_foreground(&self, foreground: bool) -> ForegroundSample {
+        self.foreground_clock
+            .lock()
+            .map_or(ForegroundSample::default(), |mut clock| ForegroundSample {
+                foreground,
+                millis: clock.sample(foreground),
+            })
     }
 }
 
@@ -67,12 +83,6 @@ const fn rule(allow_null_epoch: bool, required_keys: &'static [&'static str]) ->
 
 // Echo only names already published by the shared TypeScript IPC contract.
 const UNMIGRATED_CHANNELS: &[&str] = &[
-    "achievement.consume",
-    "achievement.list",
-    "achievement.preferences.apply",
-    "achievement.preferences.read",
-    "achievement.present",
-    "achievement.presentation",
     "artifact.save",
     "backup.artifact",
     "backup.create",
@@ -106,10 +116,6 @@ const UNMIGRATED_CHANNELS: &[&str] = &[
     "review.metrics",
     "settings.saveSecret",
     "skeleton.mockRecognition",
-    "statistics.series",
-    "statistics.summary",
-    "statistics.topCategories",
-    "statistics.topTransactions",
     "transaction.exportCsv",
     "window.openBillingDocs",
 ];
@@ -130,6 +136,22 @@ pub fn dispatch_ipc(
     channel: &str,
     raw_request: Value,
 ) -> Value {
+    dispatch_ipc_with_foreground(
+        state,
+        sender_label,
+        channel,
+        raw_request,
+        ForegroundSample::default(),
+    )
+}
+
+pub(crate) fn dispatch_ipc_with_foreground(
+    state: &AppState,
+    sender_label: &str,
+    channel: &str,
+    raw_request: Value,
+    foreground: ForegroundSample,
+) -> Value {
     let mut base = EnvelopeBase {
         request_id: extract_request_id(&raw_request),
         data_epoch: None,
@@ -149,17 +171,30 @@ pub fn dispatch_ipc(
     let Ok(mut ledger) = state.ledger.lock() else {
         return build_error_envelope(base, AppError::unexpected().to_payload());
     };
-    let result = if let Some(spec) = ledger_validation::channel_rule(channel) {
+    let statistics_rule = statistics::channel_rule(channel);
+    let achievement_rule = achievements::channel_rule(channel);
+    let ledger_rule = ledger_validation::channel_rule(channel);
+    let result = if let Some(spec) = statistics_rule.or(achievement_rule).or(ledger_rule) {
         (|| {
             let request = validate_request(&spec, &raw_request, base.data_epoch.as_deref())?;
-            ledger_validation::validate_payload(channel, request.payload)?;
+            if statistics_rule.is_some() {
+                statistics::validate_payload(channel, request.payload)?;
+            } else if ledger_rule.is_some() {
+                ledger_validation::validate_payload(channel, request.payload)?;
+            }
             let ledger = ledger.as_mut().ok_or_else(|| {
                 state
                     .ledger_startup_error
                     .clone()
                     .unwrap_or_else(|| AppError::new("STORAGE_UNAVAILABLE"))
             })?;
-            ledger.dispatch(channel, &request)
+            if statistics_rule.is_some() {
+                statistics::dispatch(ledger.read_context(), channel, request.payload)
+            } else if achievement_rule.is_some() {
+                achievements::dispatch(ledger, channel, &request, foreground)
+            } else {
+                ledger.dispatch(channel, &request)
+            }
         })()
     } else {
         dispatch(
@@ -170,7 +205,17 @@ pub fn dispatch_ipc(
             ledger.as_ref().map(LedgerStore::ledger_id),
         )
     };
-    if let Some(revision) = ledger.as_ref().and_then(|ledger| ledger.revision().ok()) {
+    let snapshot_revision = if statistics_rule.is_some() {
+        result
+            .as_ref()
+            .ok()
+            .and_then(|data| data["scope"]["revision"].as_i64())
+    } else {
+        None
+    };
+    if let Some(revision) =
+        snapshot_revision.or_else(|| ledger.as_ref().and_then(|ledger| ledger.revision().ok()))
+    {
         state.data_revision.store(revision, Ordering::SeqCst);
     }
     base.data_revision = state.data_revision.load(Ordering::SeqCst);
@@ -323,6 +368,333 @@ mod tests {
         let epoch = call(state, "settings.ai", Value::Null, json!({}))["dataEpoch"].clone();
         assert!(epoch.as_str().is_some_and(is_uuid_v4));
         epoch
+    }
+
+    fn manual() -> Value {
+        json!({
+            "amountFen": 199, "name": "午餐", "categoryId": "cat_other",
+            "occurredDate": "2024-02-29", "occurredTime": null,
+            "timePrecision": "date", "merchant": null, "note": null,
+        })
+    }
+
+    fn write_in_foreground(
+        state: &AppState,
+        channel: &str,
+        epoch: &Value,
+        payload: Value,
+        foreground: bool,
+    ) -> Value {
+        let mut input = request(epoch.clone(), payload);
+        input["mutationId"] = json!(Uuid::new_v4().to_string());
+        let output = dispatch_ipc_with_foreground(
+            state,
+            "main",
+            channel,
+            input,
+            ForegroundSample {
+                foreground,
+                millis: 0.0,
+            },
+        );
+        assert_eq!(output["ok"], true, "{channel}: {output}");
+        output
+    }
+
+    #[test]
+    fn statistics_and_achievement_routes_use_the_ledger() {
+        let dir = TestDir::new();
+        let state = AppState::from_layout(Some(StorageLayout::at(dir.0.clone())));
+        let epoch = epoch(&state);
+        let created = write_in_foreground(&state, "transaction.create", &epoch, manual(), false);
+        let common = json!({"period":"month", "anchorDate":"2024-02-29", "categoryIds":[], "snapshotRevision":created["dataRevision"]});
+        let mut day = common.clone();
+        day["pointDate"] = json!("2024-02-29");
+        let mut category = common.clone();
+        category["pointMonth"] = Value::Null;
+        for (channel, input, total_field) in [
+            ("statistics.series", common.clone(), "totalFen"),
+            ("statistics.summary", common, "totalFen"),
+            ("statistics.topTransactions", day, "pointTotalFen"),
+            ("statistics.topCategories", category, "totalFen"),
+        ] {
+            let response = call(&state, channel, epoch.clone(), input);
+            assert_eq!(response["data"][total_field], "199", "{response}");
+            assert_eq!(
+                response["data"]["scope"]["revision"],
+                created["dataRevision"]
+            );
+            assert_eq!(
+                response["data"]["scope"]["revision"],
+                response["dataRevision"]
+            );
+        }
+        let list = call(&state, "achievement.list", epoch.clone(), json!({}));
+        assert_eq!(list["data"]["items"][0]["origin"], "live", "{list}");
+        assert_eq!(list["data"]["notices"][0]["kind"], "unlock");
+        assert!(list["data"]["items"][0]["unlockedAt"].is_string());
+        assert_eq!(
+            call(
+                &state,
+                "achievement.preferences.read",
+                epoch.clone(),
+                json!({})
+            )["data"],
+            json!({"enabled":true, "position":"center"})
+        );
+        let presentation = dispatch_ipc_with_foreground(
+            &state,
+            "main",
+            "achievement.presentation",
+            request(epoch.clone(), json!({})),
+            ForegroundSample {
+                foreground: true,
+                millis: 123.25,
+            },
+        );
+        assert_eq!(
+            presentation["data"],
+            json!({"ledgerId":list["data"]["ledgerId"], "dataEpoch":epoch,
+            "revision":created["dataRevision"], "foreground":true, "foregroundMs":123.25,
+            "preferences":{"enabled":true, "position":"center"}})
+        );
+    }
+
+    #[test]
+    fn achievement_notices_are_atomic_foreground_gated_and_monotonic() {
+        let dir = TestDir::new();
+        let state = AppState::from_layout(Some(StorageLayout::at(dir.0.clone())));
+        let epoch = epoch(&state);
+        for _ in 0..10 {
+            write_in_foreground(&state, "transaction.create", &epoch, manual(), false);
+        }
+        let list = || {
+            call(&state, "achievement.list", epoch.clone(), json!({}))["data"]["notices"]
+                .as_array()
+                .unwrap()
+                .clone()
+        };
+        let notices = list();
+        assert_eq!(notices.len(), 2);
+        let first = notices
+            .iter()
+            .find(|n| n["achievementIds"] == json!(["entry_first"]))
+            .unwrap()["id"]
+            .clone();
+        let tenth = notices
+            .iter()
+            .find(|n| n["achievementIds"] == json!(["entry_10"]))
+            .unwrap()["id"]
+            .clone();
+        let present = |ids, foreground| {
+            write_in_foreground(
+                &state,
+                "achievement.present",
+                &epoch,
+                json!({"noticeIds":ids}),
+                foreground,
+            )["data"]
+                .clone()
+        };
+        let consume = |id: &Value, status| {
+            write_in_foreground(
+                &state,
+                "achievement.consume",
+                &epoch,
+                json!({"noticeId":id, "state":status}),
+                false,
+            )["data"]
+                .clone()
+        };
+        let apply = |enabled| {
+            write_in_foreground(
+                &state,
+                "achievement.preferences.apply",
+                &epoch,
+                json!({"enabled":enabled, "position":"bottom-right"}),
+                false,
+            )["data"]
+                .clone()
+        };
+
+        assert_eq!(present(json!([first, tenth]), false), false);
+        assert_eq!(
+            present(json!([first, Uuid::new_v4().to_string()]), true),
+            false
+        );
+        assert_eq!(list(), notices);
+        assert_eq!(present(json!([first]), true), true);
+        assert_eq!(present(json!([tenth, first]), true), false);
+        assert_eq!(consume(&first, "suppressed")["status"], "shown");
+        assert_eq!(
+            apply(false),
+            json!({"enabled":false, "position":"bottom-right"})
+        );
+        assert_eq!(present(json!([tenth]), true), false);
+        assert_eq!(consume(&tenth, "shown")["status"], "suppressed");
+        let closed = consume(&first, "closed");
+        assert_eq!(closed["status"], "closed");
+        assert_eq!(consume(&first, "shown"), closed);
+        assert_eq!(consume(&first, "suppressed"), closed);
+        assert_eq!(apply(true)["enabled"], true);
+        assert_eq!(present(json!([tenth]), true), false);
+        assert_eq!(list().len(), 2);
+    }
+
+    #[test]
+    fn invalid_achievement_and_statistics_requests_are_rejected_at_the_ipc_boundary() {
+        let dir = TestDir::new();
+        let state = AppState::from_layout(Some(StorageLayout::at(dir.0.clone())));
+        let epoch = epoch(&state);
+        for (channel, payload, code) in [
+            (
+                "achievement.preferences.apply",
+                json!({"enabled":1,"position":"center"}),
+                "INVALID_NOTICE_PREFERENCES",
+            ),
+            (
+                "achievement.present",
+                json!({"noticeIds":[REQUEST_ID, REQUEST_ID]}),
+                "INVALID_NOTICE_IDS",
+            ),
+            (
+                "achievement.consume",
+                json!({"noticeId":REQUEST_ID,"state":"pending"}),
+                "INVALID_NOTICE_CONSUMPTION",
+            ),
+        ] {
+            let bare = call(&state, channel, epoch.clone(), payload.clone());
+            assert_eq!(
+                bare["error"]["fieldErrors"][0]["code"],
+                "MUTATION_ID_REQUIRED"
+            );
+            let mut input = request(epoch.clone(), payload);
+            input["mutationId"] = json!(Uuid::new_v4().to_string());
+            let rejected = dispatch_ipc(&state, "main", channel, input);
+            assert_eq!(rejected["error"]["code"], "FIELD_INVALID", "{rejected}");
+            assert_eq!(rejected["error"]["fieldErrors"][0]["code"], code);
+        }
+        let stats = json!({"period":"day","anchorDate":"2024-02-29","categoryIds":["@bad"],"snapshotRevision":-1});
+        let missing_epoch = call(&state, "statistics.series", Value::Null, stats.clone());
+        assert_eq!(
+            missing_epoch["error"]["fieldErrors"][0]["code"],
+            "EPOCH_REQUIRED"
+        );
+        let invalid = call(&state, "statistics.series", epoch.clone(), stats);
+        assert_eq!(invalid["error"]["code"], "FIELD_INVALID");
+        assert_eq!(
+            invalid["error"]["fieldErrors"],
+            json!([
+                {"path":"payload.period","code":"EXPECTED_PERIOD"},
+                {"path":"payload.categoryIds","code":"EXPECTED_IDS"},
+                {"path":"payload.snapshotRevision","code":"EXPECTED_REVISION"},
+            ])
+        );
+        let extra = call(
+            &state,
+            "achievement.presentation",
+            epoch,
+            json!({"foreground":true}),
+        );
+        assert_eq!(extra["error"]["code"], "PAYLOAD_INVALID");
+    }
+
+    #[test]
+    fn a_settlement_failure_is_diagnostic_and_does_not_undo_the_committed_transaction() {
+        let dir = TestDir::new();
+        let state = AppState::from_layout(Some(StorageLayout::at(dir.0.clone())));
+        let epoch = epoch(&state);
+        {
+            let mut guard = state.ledger.lock().unwrap();
+            let db = guard.as_mut().unwrap().read_context().db;
+            db.execute_batch(
+                "CREATE TRIGGER fail_achievement BEFORE INSERT ON achievement_unlock
+                BEGIN SELECT RAISE(ABORT, 'simulated settlement failure'); END;",
+            )
+            .unwrap();
+        }
+        let created = write_in_foreground(&state, "transaction.create", &epoch, manual(), false);
+        assert_eq!(created["dataRevision"], 1);
+        let id = created["data"]["transaction"]["id"].clone();
+        {
+            let mut guard = state.ledger.lock().unwrap();
+            let db = guard.as_mut().unwrap().read_context().db;
+            let error: String = db
+                .query_row("SELECT error_code FROM achievement_diagnostic", [], |r| {
+                    r.get(0)
+                })
+                .unwrap();
+            assert_eq!(error, "INTEGRITY_ERROR");
+            assert_eq!(
+                db.query_row("SELECT count(*) FROM achievement_fact", [], |r| r
+                    .get::<_, i64>(0))
+                    .unwrap(),
+                0
+            );
+            db.execute_batch("DROP TRIGGER fail_achievement").unwrap();
+        }
+        let updated = write_in_foreground(
+            &state,
+            "transaction.update",
+            &epoch,
+            json!({"id":id,"expectedVersion":1,"patch":{"name":"晚餐"}}),
+            false,
+        );
+        assert_eq!(updated["dataRevision"], 2);
+        {
+            let mut guard = state.ledger.lock().unwrap();
+            let db = guard.as_mut().unwrap().read_context().db;
+            assert!(db
+                .prepare("SELECT 1 FROM achievement_unlock WHERE achievement_id='entry_first'")
+                .unwrap()
+                .exists([])
+                .unwrap());
+            db.execute_batch(
+                "CREATE TEMP TABLE settlement_probe (source_id TEXT);
+                 CREATE TEMP TRIGGER observe_settlement BEFORE INSERT ON achievement_fact
+                 BEGIN INSERT INTO settlement_probe VALUES (NEW.source_id); END;",
+            )
+            .unwrap();
+        }
+        let settlement_calls = || {
+            let mut guard = state.ledger.lock().unwrap();
+            guard
+                .as_mut()
+                .unwrap()
+                .read_context()
+                .db
+                .query_row("SELECT count(*) FROM settlement_probe", [], |r| {
+                    r.get::<_, i64>(0)
+                })
+                .unwrap()
+        };
+        let deleted = write_in_foreground(
+            &state,
+            "transaction.softDelete",
+            &epoch,
+            json!({"id":id,"expectedVersion":2}),
+            false,
+        );
+        assert_eq!(deleted["dataRevision"], 3);
+        assert_eq!(settlement_calls(), 1);
+        let list = call(&state, "achievement.list", epoch.clone(), json!({}));
+        assert_eq!(list["data"]["progress"]["entries"], 0);
+        assert_eq!(list["data"]["progress"]["activityDays"], 1);
+        assert_eq!(list["data"]["items"][0]["unlocked"], true);
+        let before_restore = settlement_calls();
+        let restored = write_in_foreground(
+            &state,
+            "transaction.restore",
+            &epoch,
+            json!({"id":id,"expectedVersion":3}),
+            false,
+        );
+        assert_eq!(restored["dataRevision"], 4);
+        assert_eq!(settlement_calls(), before_restore + 1);
+        assert_eq!(
+            call(&state, "achievement.list", epoch, json!({}))["data"]["progress"]["entries"],
+            1
+        );
     }
 
     #[test]

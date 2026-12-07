@@ -7,9 +7,15 @@ pub mod privacy;
 pub mod router;
 
 use appearance::ThemeSource;
-use router::{dispatch_ipc, AppState};
+use router::{dispatch_ipc_with_foreground, AppState};
 use serde_json::Value;
-use tauri::{Manager, Theme, WebviewWindow, WebviewWindowBuilder};
+use tauri::{Manager, Theme, WebviewWindow, WebviewWindowBuilder, Window, WindowEvent};
+
+fn is_foreground(window: &Window) -> bool {
+    matches!(window.is_focused(), Ok(true))
+        && matches!(window.is_visible(), Ok(true))
+        && matches!(window.is_minimized(), Ok(false))
+}
 
 #[tauri::command]
 fn bookkeep_ipc(
@@ -18,7 +24,17 @@ fn bookkeep_ipc(
     channel: String,
     request: Value,
 ) -> Value {
-    let response = dispatch_ipc(&state, window.label(), &channel, request);
+    let foreground = if window.label() == "main"
+        && matches!(
+            channel.as_str(),
+            "achievement.presentation" | "achievement.present"
+        ) {
+        state.sample_foreground(is_foreground(&window.as_ref().window()))
+    } else {
+        Default::default()
+    };
+    let response =
+        dispatch_ipc_with_foreground(&state, window.label(), &channel, request, foreground);
     if channel == "appearance.apply" && response["ok"] == true {
         let theme = match response["data"].as_str() {
             Some("light") => Some(Theme::Light),
@@ -55,6 +71,16 @@ pub fn run() {
     let result = tauri::Builder::default()
         .manage(state)
         .invoke_handler(tauri::generate_handler![bookkeep_ipc])
+        .on_window_event(|window, event| {
+            if window.label() == "main" {
+                let foreground = match event {
+                    WindowEvent::Focused(false) | WindowEvent::Destroyed => false,
+                    WindowEvent::Focused(true) | WindowEvent::Resized(_) => is_foreground(window),
+                    _ => return,
+                };
+                window.state::<AppState>().sample_foreground(foreground);
+            }
+        })
         .setup(|app| {
             let state = app.state::<AppState>();
             // Supply the WebView2 profile path before creating the window.
@@ -67,12 +93,13 @@ pub fn run() {
                 ThemeSource::Dark => Some(Theme::Dark),
             };
 
-            WebviewWindowBuilder::from_config(app, &app.config().app.windows[0])?
+            let window = WebviewWindowBuilder::from_config(app, &app.config().app.windows[0])?
                 .data_directory(profile)
                 .theme(theme)
                 .on_navigation(|url| is_allowed_navigation_url(url.as_str(), tauri::is_dev()))
                 .on_new_window(|_, _| tauri::webview::NewWindowResponse::Deny)
                 .build()?;
+            state.sample_foreground(is_foreground(&window.as_ref().window()));
             Ok(())
         })
         .run(tauri::generate_context!());
