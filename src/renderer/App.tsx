@@ -12,7 +12,7 @@ import { QueuePage } from './pages/QueuePage';
 import { ReviewPage } from './pages/ReviewPage';
 import { SettingsPage } from './pages/SettingsPage';
 import { StatisticsPage } from './pages/StatisticsPage';
-import { bridgeAvailable, call } from './lib/bridge';
+import { bridgeAvailable, call, getBridge } from './lib/bridge';
 import { BRIDGE_UNAVAILABLE_TEXT, describeError } from './lib/messages';
 import { primaryNavId, type AiPageId, type NavId } from '../shared/nav';
 import type { AiSettingsView, ProviderCapabilitiesView, SecretStatusView } from '../shared/dto';
@@ -56,7 +56,7 @@ export function App(): JSX.Element {
   const registerImageGuard=useCallback((guard:LeaveGuard)=>{imageGuard.current=guard;},[]);
   const closeRequest=useRef<string|null>(null);
   useEffect(()=>{
-    const api=window.bookkeep;if(!api)return;
+    const api = getBridge(); if (!api) return;
     const cancel=()=>{const requestId=closeRequest.current;closeRequest.current=null;if(requestId)void api.windowLifecycle.resolveClose({requestId,decision:'cancel'});};
     const stop=api.windowLifecycle.onCloseRequested(r=>{
       if(closeRequest.current)return;closeRequest.current=r.requestId;void api.windowLifecycle.ready({ready:true});
@@ -100,7 +100,7 @@ export function App(): JSX.Element {
     achievementController.reset();
     setDetailFilter(undefined);
     setImportVisited(false);
-    imageGuard.current=null;leaveGuard.current=null;closeRequest.current=null;void window.bookkeep?.windowLifecycle.ready({ready:true});
+    imageGuard.current=null;leaveGuard.current=null;closeRequest.current=null;void getBridge()?.windowLifecycle.ready({ready:true});
     setAiPage('import');
     setStatisticsInput(value => ({ ...value, snapshotRevision: null }));
   }, []);
