@@ -1,9 +1,8 @@
-import type { BookKeepApi } from '../shared/api';
+import type { TauriInternalsLike } from '../renderer/lib/tauri-transport';
 
 declare global {
   interface Window {
-    /** 由受限 preload 注入；未注入时页面必须显示边界错误而不是崩溃。 */
-    readonly bookkeep: BookKeepApi;
+    readonly __TAURI_INTERNALS__?: TauriInternalsLike;
   }
 }
 

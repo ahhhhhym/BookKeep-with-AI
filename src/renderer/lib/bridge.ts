@@ -35,8 +35,6 @@ export function resetBridgeCache(): void {
 
 export function getBridge(): BookKeepApi | null {
   if (typeof window === 'undefined') return null;
-  const electronApi = window.bookkeep;
-  if (electronApi) return electronApi;
   if (!isTauriRuntime(window)) return null;
   const internals = window.__TAURI_INTERNALS__;
   if (tauriCache?.internals === internals) return tauriCache.api;

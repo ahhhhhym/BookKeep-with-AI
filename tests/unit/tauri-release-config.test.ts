@@ -29,7 +29,12 @@ describe('Tauri release configuration', () => {
       devUrl: 'http://127.0.0.1:5273',
       frontendDist: '../dist/renderer',
     });
+    expect(packageInfo).not.toHaveProperty('main');
+    expect(packageInfo).not.toHaveProperty('allowScripts');
+    expect(packageInfo.devDependencies).toHaveProperty(['@tauri-apps/cli']);
     expect(packageInfo.scripts).toMatchObject({
+      dev: 'npx --no-install tauri dev',
+      build: 'npm run build:renderer:tauri',
       'dev:renderer': 'vite --config vite.config.ts',
       'build:renderer:tauri': 'node scripts/build-tauri-renderer.mjs',
       'tauri:build': 'npx --no-install tauri build',

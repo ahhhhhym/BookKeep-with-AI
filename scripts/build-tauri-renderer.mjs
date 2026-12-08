@@ -7,7 +7,6 @@ import { verifyIcons } from './verify-icons.mjs';
 const icons = await verifyIcons({ write: false });
 if (!icons.ok) throw new Error('图标核验失败');
 
-process.env.BOOKKEEP_RUNTIME = 'tauri';
 await viteBuild({
   configFile: path.join(ROOT, 'vite.config.ts'),
   mode: 'production',

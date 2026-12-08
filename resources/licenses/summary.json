@@ -2,33 +2,6 @@
   "generatedBy": "scripts/collect-licenses.mjs",
   "packages": [
     {
-      "name": "sharp",
-      "version": "0.35.5",
-      "license": "Apache-2.0",
-      "fileName": "sharp/LICENSE",
-      "sha256": "73BA74DFAA520B49A401B5D21459A8523A146F3B7518A833EEA5EFA85130BF68",
-      "scope": "runtime",
-      "purpose": "本地图片内容校验与裁剪遮盖"
-    },
-    {
-      "name": "@img/sharp-win32-x64",
-      "version": "0.35.5",
-      "license": "Apache-2.0 AND LGPL-3.0-or-later",
-      "fileName": "@img/sharp-win32-x64/LICENSE",
-      "sha256": "DC1F5D2D43C5531DFE0ACAF4E950EA5DBE3E61E1850CF0E983BDA7EFC10D6693",
-      "scope": "runtime",
-      "purpose": "Sharp Windows x64 原生解码及 libvips"
-    },
-    {
-      "name": "electron",
-      "version": "44.9.1",
-      "license": "MIT",
-      "fileName": "electron/LICENSE",
-      "sha256": "5154E165BD6C2CC0CFBCD8916498C7ABAB0497923BAFCD5CB07673FE8480087D",
-      "scope": "runtime",
-      "purpose": "桌面运行时"
-    },
-    {
       "name": "react",
       "version": "19.3.1",
       "license": "MIT",
@@ -65,15 +38,6 @@
       "purpose": "图标 slug 核验与许可原文来源"
     },
     {
-      "name": "better-sqlite3",
-      "version": "13.0.3",
-      "license": "MIT",
-      "fileName": "better-sqlite3/LICENSE",
-      "sha256": "09856B52897C91AB67E7456EF43067019F31DFD3B87FDA72E655736B1EBDEE55",
-      "scope": "runtime",
-      "purpose": "本地 SQLite 原生模块（N-API）"
-    },
-    {
       "name": "vite",
       "version": "8.3.4",
       "license": "MIT",
@@ -83,15 +47,6 @@
       "purpose": "渲染层构建"
     },
     {
-      "name": "esbuild",
-      "version": "0.28.2",
-      "license": "MIT",
-      "fileName": "esbuild/LICENSE.md",
-      "sha256": "B40EC5BAEC7BB34FA5B1C09521FA3CD52D5FAD7ADAFED74932A2010D3612A681",
-      "scope": "build",
-      "purpose": "主进程/preload 打包"
-    },
-    {
       "name": "typescript",
       "version": "5.9.3",
       "license": "Apache-2.0",
@@ -99,15 +54,6 @@
       "sha256": "A7D00BFD54525BC694B6E32F64C7EBCF5E6B7AE3657BE5CC12767BCE74654A47",
       "scope": "build",
       "purpose": "类型检查"
-    },
-    {
-      "name": "electron-builder",
-      "version": "26.15.3",
-      "license": "MIT",
-      "fileName": "electron-builder/LICENSE",
-      "sha256": "BED8D0AB3E6031817F775A641FF37313B0F5591BC8BA0ED79B978DAFBD4231CE",
-      "scope": "build",
-      "purpose": "Windows ZIP 打包"
     },
     {
       "name": "vitest",
@@ -126,6 +72,15 @@
       "sha256": "29B68325FE026047D13E187B44C33B2ACACF7DC647DEC4583702E59F235E13B5",
       "scope": "build",
       "purpose": "React 构建插件"
+    },
+    {
+      "name": "@tauri-apps/cli",
+      "version": "2.13.0",
+      "license": "Apache-2.0 OR MIT",
+      "fileName": "@tauri-apps/cli/LICENSE-MIT",
+      "sha256": "9DD42EA92CFF2EDE5CD477CBFCCE051B2D0115C0AC7F368EE88CB545055DFF1D",
+      "scope": "build",
+      "purpose": "Tauri 开发与打包命令"
     }
   ]
 }

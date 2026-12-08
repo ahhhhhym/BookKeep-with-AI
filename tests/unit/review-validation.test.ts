@@ -1,6 +1,6 @@
 import {expect,it} from 'vitest';
 import {reviewFieldErrors} from '../../src/shared/review-validation';
-import {proposal} from './db/review-fixture';
+import {makeProposal as proposal} from './fixtures';
 const cats=[{id:'cat_food',enabled:true}];
 it('four missing fields on entry in focus order',()=>expect(reviewFieldErrors(proposal({amountFen:null,occurredDate:null,timePrecision:'unknown',name:null,categoryId:null}),cats).map(e=>e.field)).toEqual(['amountFen','occurredDate','name','categoryId']));
 it.each([0,-1,1.5,1000000000])('invalid fen %s',amountFen=>expect(reviewFieldErrors(proposal({amountFen}),cats)[0]?.field).toBe('amountFen'));

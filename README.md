@@ -1,10 +1,10 @@
 # BookKeepAI
 
-中文 Windows 桌面 AI 辅助记账应用，基于 Electron、React、TypeScript 和 SQLite。面向 Windows 10/11 x64，本地单用户，人民币记账，账本时区为 Asia/Shanghai。
+中文 Windows 桌面 AI 辅助记账应用，基于 Tauri v2、Rust、React、TypeScript、Vite 和 SQLite。面向 Windows 10/11 x64，本地单用户，人民币记账，账本时区为 Asia/Shanghai。
 
 已实现手工记账、编辑与软删除恢复、分类筛选、周/月/年统计，以及 DeepSeek 密钥安全配置、图片裁剪遮盖、持久化识别队列和待审草稿。AI 结果不会自动进入正式账本。
 
-当前正式版本为 **0.2.1**，提供 Windows x64 免安装 ZIP、当前用户 EXE 安装包及独立源码 ZIP。AI 识别是辅助功能，结果须由用户逐笔审核后才能进入正式账本。
+本源码版本为 **1.0.0**，Windows x64 安装包由 Tauri 生成。
 
 窗口标题区融入界面，保留原生窗口按钮；主内容在侧栏外水平居中。一级菜单为账本、统计、AI记账、数据管理、成就、设置；AI记账内切换图片导入、任务队列、候选审核，同会话记忆最近子页。成就页展示十项账本成就及连续记账进度，提示开关和位置可在设置中调整。独立分类管理界面已移除，业务分类与历史关联保留。记账筛选默认折叠，当前筛选 CSV 导出在展开区，全部正式支出导出仍在数据管理。
 
@@ -14,57 +14,36 @@
 
 ## 怎么运行起来
 
-1. 安装 Node.js 22.12 或更高版本（含 npm），系统使用 Windows 10/11 x64。
-2. 克隆仓库并进入项目目录：
+1. 在 Windows 10/11 x64 安装 Node.js 24、Rust MSVC 工具链、Visual Studio C++ Build Tools 和 WebView2 Runtime。构建脚本使用 Node.js 原生加载 TypeScript。
+2. 克隆仓库并进入项目目录。
 
 ```sh
 git clone https://github.com/ahhhhhym/BookKeep-with-AI.git
 cd BookKeep-with-AI
 ```
 
-3. 按锁文件安装依赖，先构建，再启动开发窗口：
+3. 按锁文件安装前端依赖并启动桌面开发窗口。
 
 ```sh
-npm ci --ignore-scripts
-npm rebuild electron esbuild
-node node_modules/electron/install.js
-npm run build
+npm ci
 npm run dev
 ```
 
-构建和检查：
+`npm run build` 构建渲染资源到 `dist/renderer/`。`npm run licenses` 更新第三方许可清单。
 
-```sh
-npm run typecheck
-npm test -- --maxWorkers=2
-npm run build
-npm run smoke:electron
-```
-
-依赖安装先跳过自动脚本，再执行 Electron 和 esbuild 的安装步骤；SQLite 使用依赖自带的 Windows 预编译模块，避免当前 npm 自动触发 C++ 编译。安装需联网，下载 Electron 较慢时请等待完成。
-
-`npm run build` 生成 `dist/`，首次构建会放置应用所需的合成图片探针。开发窗口关闭后，在终端按 Ctrl+C 停止开发服务。自动化测试使用合成数据；上述命令不会主动调用收费识图接口。
+`npm run verify` 运行 TypeScript 类型检查、Vitest、图标核验、渲染构建及 Rust 检查和测试。依赖已缓存时，可将 `CARGO_NET_OFFLINE` 设为 `true` 离线运行构建检查。
 
 ## 数据与密钥
 
 账本、附件和本地配置保存在 `%LOCALAPPDATA%\BookKeepAI`。DeepSeek 密钥在应用设置页输入，由 Windows 当前用户绑定加密保存；系统加密不可用时仅在会话内保留。真实识图需要网络及用户确认，手工记账可离线使用。
 
-`.env.example` 仅列出可选开发变量名并留空，默认无需填写。Electron 主进程不会自动加载 `.env`；DeepSeek 密钥通过应用设置页配置，不放入该文件。不要把真实密钥写入源码或提交到 Git。
+DeepSeek 密钥通过应用设置页配置。
 
 ## S13 样本与评测框架
 
 “数据管理”提供显式的许可/脱敏声明、独立数据集同意、样本登记、多笔人工真值与纠错历史、二次人工复核、整组固定划分、JSONL及图片清单导出。未标注是`null`，明确无交易是`[]`；不可见字段为unknown，人类外部补充须标assisted。AI预测从同图已完成任务冻结，与人工标签分开；无预测来源不代表零检出。默认不从账本或候选自动建立数据集。
 
-最小合成闭环（零外部HTTP，不需要密钥）：
-
-```sh
-npm run dataset:demo
-npx vitest run dataset
-```
-
-可指定新的本地目录，例如 `npm run dataset:demo -- ".tmp/S13 合成演示"`。脚本生成6张明确标记的合成图片、人工真值和预定盲对齐，实际执行登记→校验→整组划分→导出→prepare/validate→两次mock评测，并核对可手算分子/分母。输出目录含`demo-result.json`、`report.json`与独立manifest/JSONL/图片；请使用新目录重复演示。合成样本不足50张，只做train/dev探索；不能从这些分数推断真实模型质量。
-
-应用中的mock为空预测基线，真实质量评测使用已安装DeepSeek图片transport；须另行同意所选版本/split的逐图上传并确认费用。推理结束后先按隐藏被评字段值的证据定位导入人工盲对齐，再计分；不得按得分选匹配。提示词在`src/main/services/dataset/prompt.ts`版本化，报告记录源码/prompt/manifest hash、实际模型、分母、场景、失败、真实耗时与用量缺失。输入冻结和指标可复算不保证远端模型每次输出相同。默认每图只发送一次，无自动收费重试。
+应用中的 mock 为空预测基线。真实质量评测须另行同意所选版本和 split 的逐图上传并确认费用。推理结束后，按隐藏被评字段值的证据定位导入人工盲对齐，再计分。
 
 test锁定后拒绝开发/调优访问和普通导出；最终评测只给聚合结果与盲定位，接触test误差调优必须登记污染退役。版本中的同图、同交易/订单及人类声明近似关系通过连通分组隔离；同店同额真实第二笔仍保留独立交易标签。新增跨split近似关系会失效旧版本，不静默移动test。
 
@@ -78,19 +57,11 @@ test接触记录独立保存在匿名`test-contacts.json`中，旧state回拷、
 
 `assets/app/icon.png` 是原创应用图标，由 `npm run icon:generate` 生成；界面图标通过锁定版本的 Lucide 依赖提供，许可位于 `resources/licenses/`。`node_modules/`、`dist/`、`build/`、本地数据库、日志和备份均不上传。
 
-## Windows x64 发行文件
+## Windows x64 安装包
 
-`npm run package:release` 使用干净工作区的已提交源码，在隔离目录构建并安装锁定生产依赖。输出位于 `release/<package版本>/`，包含软件 ZIP、独立源码 ZIP、NSIS EXE 安装包和 `SHA256SUMS.txt`。同名目录存在时拒绝覆盖。源码包只含应用源码、必要资源、许可及构建说明，不含依赖目录或用户数据。此命令只生成本地文件，不自动上传或发布。旧 `package:zip` 保留供历史版本流程使用。
+`npm run tauri:build` 在本地构建 NSIS 安装包，默认输出到 `src-tauri/target/release/bundle/nsis/`。安装范围为 Windows 当前用户。
 
-软件 ZIP 完整解压后启动 `BookKeepAI.exe`；安装版运行 `BookKeepAI-<版本>-win-x64-setup.exe`，按向导选择安装目录。两者均无需 Node、Python、Codex 或 DSH。安装版面向当前用户，无需管理员权限，卸载保留账本。
-
-首次使用为空账本，数据放在 `%LOCALAPPDATA%\BookKeepAI`，不会随程序目录移动。ZIP 和安装版共用同一用户的数据目录，请勿同时运行。升级前关闭应用，在数据管理中创建并另存 `.bkdb` 备份，再安装新版或解压到新目录。本版本未数字签名，下载后请核对 `SHA256SUMS.txt`。
-
-## 自动化回归命令
-
-`npm run test:regression -- ".tmp/S16 新回归"` 顺序运行类型检查、维护测试、图标检查、构建、首启/重启、真实 Electron/IPC/SQLite 流程和进程中断，以及隔离临时目录的打包冒烟。每次使用新输出目录，命令、退出码、日志和失败截图保留在该目录；已配置 lint 时才运行 lint。运行前设置 `BOOKKEEP_QA_NODE_MODULES`，指向一个已安装 `playwright` 的 `node_modules` 目录；该包只供开发回归，不是应用运行依赖。
-
-回归使用独立临时账本、合成图片及模拟 HTTP，不读取真实密钥或调用收费识图。临时 `electron-builder --dir` 产物实际启动并验证随包的原生 SQLite、资源及重启，只作构建冒烟，不生成正式交付 ZIP，也不代替 S17/S19 或双系统验收。真实 DeepSeek smoke 仍需另行具备样本、密钥及费用授权。
+账本保存在 `%LOCALAPPDATA%\BookKeepAI`。升级前关闭应用，在数据管理中创建并另存 `.bkdb` 备份。
 
 ## 备份、恢复与CSV
 
@@ -105,5 +76,3 @@ test接触记录独立保存在匿名`test-contacts.json`中，旧state回拷、
 0.2.1 更新：优化导航、弹窗、图表选点、加载和状态反馈动效。统计金额变化后平滑过渡，减少动态效果模式下直接显示最终金额。
 
 0.2.0 更新：主菜单与AI子页的线框/实心图标；单编辑区裁剪遮盖及键盘操作（方向键移动、Alt调整尺寸、Shift加速）；未保存图片的保存/放弃/继续保护；待审核候选逐笔删除恢复（与拒绝分开，恢复须重新审核）；四必填即时错误提示；官方DeepSeek接口的本地计费时段提示。无永久候选清除或自动错峰。政策适用0.2.0，自2026-11-05生效。
-
-EXE 为完整离线安装包，采用 7z solid/LZMA 压缩；应用未使用自动更新，安装包不附带差分更新分包。ZIP 与 EXE 使用同一份已校验程序载荷，当前用户安装、可选择快捷方式，卸载保留账本。

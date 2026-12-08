@@ -264,10 +264,10 @@ describe('Tauri lifecycle events', () => {
   });
 });
 
-it('routes through a cached Tauri API with Electron priority and browser-safe fallback', () => {
+it('uses a cached Tauri API and handles browsers without the desktop runtime', () => {
   const first = runtime();
   const second = runtime();
-  const browser: { bookkeep?: typeof first.api; __TAURI_INTERNALS__?: unknown } = {};
+  const browser: { __TAURI_INTERNALS__?: unknown } = {};
   vi.stubGlobal('window', undefined);
   expect(getBridge()).toBeNull();
   vi.stubGlobal('window', browser);
@@ -282,10 +282,6 @@ it('routes through a cached Tauri API with Electron priority and browser-safe fa
   const replaced = getBridge();
   expect(replaced).not.toBeNull();
   expect(replaced).not.toBe(cached);
-  browser.bookkeep = first.api;
-  expect(getBridge()).toBe(first.api);
-  delete browser.bookkeep;
-  expect(getBridge()).toBe(replaced);
   resetBridgeCache();
   expect(getBridge()).not.toBe(replaced);
 });

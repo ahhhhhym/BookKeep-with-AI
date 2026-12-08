@@ -77,17 +77,3 @@ npm-debug.log*
 *.7z
 *.exe
 *.msi
-
-# 阶段取证、截图及真实收费探针脚本仅供本地使用
-/scripts/capture-ui.mjs
-/scripts/fixture-s10.mjs
-/scripts/make-s09-fixture.ps1
-/scripts/manifest-s09.ps1
-/scripts/probe-s09.mjs
-/scripts/real-s10.mjs
-/scripts/selftest-s09.mjs
-/scripts/selftest-s10.mjs
-/scripts/smoke-s06.mjs
-/scripts/smoke-s07.mjs
-/scripts/smoke-s09.mjs
-/scripts/smoke-s10.mjs
