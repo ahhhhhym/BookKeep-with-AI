@@ -4,8 +4,13 @@ use crate::envelope::{is_uuid_v4, AppError};
 use crate::ledger::store::archive_date;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
-use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use serde::{
+    de::{self, DeserializeOwned, MapAccess, Visitor},
+    ser::SerializeMap,
+    Deserialize, Deserializer, Serialize, Serializer,
+};
 use sha2::{Digest, Sha256};
+use std::fmt;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -37,16 +42,56 @@ pub(super) struct Preparation {
     version: String,
     backup_id: String,
     ledger_id: String,
-    kind: String,
     mutation_id: String,
+    kind: String,
     prepared_at: String,
     payload_hash: String,
 }
 
 #[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 struct Seal<T> {
     fact: T,
     signature: String,
+}
+
+struct OrderedObject(Vec<(String, String)>);
+
+impl<'de> Deserialize<'de> for OrderedObject {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ObjectVisitor;
+
+        impl<'de> Visitor<'de> for ObjectVisitor {
+            type Value = OrderedObject;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("an object with unique string fields")
+            }
+
+            fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
+                let mut fields: Vec<(String, String)> = Vec::new();
+                while let Some((key, value)) = map.next_entry::<String, String>()? {
+                    if fields.iter().any(|(existing, _)| existing == &key) {
+                        return Err(de::Error::custom("duplicate fact key"));
+                    }
+                    fields.push((key, value));
+                }
+                Ok(OrderedObject(fields))
+            }
+        }
+
+        deserializer.deserialize_map(ObjectVisitor)
+    }
+}
+
+impl Serialize for OrderedObject {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(Some(self.0.len()))?;
+        for (key, value) in &self.0 {
+            map.serialize_entry(key, value)?;
+        }
+        map.end()
+    }
 }
 
 fn invalid() -> AppError {
@@ -146,11 +191,18 @@ fn signed<T: Serialize>(fact: T, key: &SigningKey) -> Result<Vec<u8>, AppError> 
     serde_json::to_vec(&Seal { fact, signature }).map_err(|_| invalid())
 }
 
-fn verified<T: DeserializeOwned + Serialize>(bytes: &[u8], key: &VerifyingKey) -> Result<T, AppError> {
+fn verified<T: DeserializeOwned>(bytes: &[u8], key: &VerifyingKey) -> Result<T, AppError> {
+    // Serde also accepts positional arrays for structs. A seal must be a JSON object.
+    if bytes.iter().copied().find(|b| !b.is_ascii_whitespace()) != Some(b'{') {
+        return Err(invalid());
+    }
     let seal: Seal<T> = serde_json::from_slice(bytes).map_err(|_| invalid())?;
+    // The typed pass validates the schema. The ordered pass preserves the signed key order
+    // and normalizes whitespace and string escapes as JSON.stringify does.
+    let ordered: Seal<OrderedObject> = serde_json::from_slice(bytes).map_err(|_| invalid())?;
     let signature = STANDARD.decode(seal.signature).map_err(|_| invalid())?;
     let signature = Signature::from_slice(&signature).map_err(|_| invalid())?;
-    let bytes = serde_json::to_vec(&seal.fact).map_err(|_| invalid())?;
+    let bytes = serde_json::to_vec(&ordered.fact).map_err(|_| invalid())?;
     key.verify(&bytes, &signature).map_err(|_| invalid())?;
     Ok(seal.fact)
 }
@@ -168,7 +220,7 @@ pub(super) fn canonical_instant(value: &str) -> bool {
 pub(super) fn prepare(path: &Path, backup_id: &str, ledger_id: &str, mutation_id: &str, now: &str, key: &SigningKey) -> Result<Preparation, AppError> {
     let fact = Preparation {
         version: PREPARED.into(), backup_id: backup_id.into(), ledger_id: ledger_id.into(),
-        kind: "manual".into(), mutation_id: mutation_id.into(), prepared_at: now.into(),
+        mutation_id: mutation_id.into(), kind: "manual".into(), prepared_at: now.into(),
         payload_hash: file_hash(path, None)?,
     };
     append_frame(path, &signed(&fact, key)?, PREPARED_MAGIC)?;
@@ -226,4 +278,113 @@ pub(super) fn inspect(path: &Path, manifest: &super::Manifest) -> Result<(Option
         Ok(c)
     })().ok();
     Ok((Some(length), success))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backup::{Manifest, TempArchive};
+    use std::fs;
+    use uuid::Uuid;
+
+    fn seal_fact(fact: &str, key: &SigningKey) -> String {
+        let signature = STANDARD.encode(key.sign(fact.as_bytes()).to_bytes());
+        format!(r#"{{"fact":{fact},"signature":"{signature}"}}"#)
+    }
+
+    fn assert_invalid<T: DeserializeOwned>(seal: &str, key: &VerifyingKey) {
+        assert_eq!(verified::<T>(seal.as_bytes(), key).err().unwrap().code(), "BACKUP_INVALID");
+    }
+
+    #[test]
+    fn electron_witness_verifies_signed_fact_order_and_rejects_invalid_seals() {
+        let key = SigningKey::from_bytes(&[42; 32]);
+        let verifying_key = key.verifying_key();
+        let backup_id = "11111111-1111-4111-8111-111111111111";
+        let ledger_id = "22222222-2222-4222-8222-222222222222";
+        let mutation_id = "33333333-3333-4333-8333-333333333333";
+        let prepared_at = "2026-12-08T00:00:00.000Z";
+        let succeeded_at = "2026-12-08T00:00:01.000Z";
+        let archive = TempArchive(std::env::temp_dir().join(format!("witness-{}.bkdb", Uuid::new_v4())));
+        let path = &archive.0;
+        let payload = [0_u8; 512];
+        let payload_hash = format!("{:x}", Sha256::digest(payload));
+        fs::write(path, payload).unwrap();
+
+        let preparation = format!(
+            r#"{{"version":"bk-prepared.v2","backupId":"{backup_id}","ledgerId":"{ledger_id}","mutationId":"{mutation_id}","kind":"manual","preparedAt":"{prepared_at}","payloadHash":"{payload_hash}"}}"#
+        );
+        let frame = seal_fact(&preparation, &key);
+        let prepared: Preparation = verified(frame.as_bytes(), &verifying_key).unwrap();
+        assert_eq!(serde_json::to_string(&prepared).unwrap(), preparation);
+        append_frame(path, frame.as_bytes(), PREPARED_MAGIC).unwrap();
+
+        let archive_hash = file_hash(path, None).unwrap();
+        let completion = format!(
+            r#"{{"version":"bk-completion.v2","backupId":"{backup_id}","ledgerId":"{ledger_id}","kind":"manual","mutationId":"{mutation_id}","succeededAt":"{succeeded_at}","payloadHash":"{archive_hash}"}}"#
+        );
+        let certificate = seal_fact(&completion, &key);
+        let completed: Success = verified(certificate.as_bytes(), &verifying_key).unwrap();
+        assert_eq!(completed.succeeded_at, succeeded_at);
+        fs::write(completion_path(path), certificate.as_bytes()).unwrap();
+
+        let manifest: Manifest = serde_json::from_value(serde_json::json!({
+            "manifestVersion": "bk-backup.v1",
+            "backupId": backup_id,
+            "createdAt": prepared_at,
+            "appVersion": "0.2.1",
+            "dbSchemaVersion": 5,
+            "contractVersion": "1",
+            "ledgerId": ledger_id,
+            "snapshotRevision": 0,
+            "files": [],
+            "successVersion": PREPARED,
+            "backupKind": "manual",
+            "verificationKey": public_key(&key),
+        })).unwrap();
+        let (length, success) = inspect(path, &manifest).unwrap();
+        assert_eq!(length, Some(payload.len() as u64));
+        assert_eq!(success.unwrap().mutation_id, mutation_id);
+
+        let permuted = format!(
+            r#"{{"kind":"manual","version":"bk-prepared.v2","backupId":"{backup_id}","ledgerId":"{ledger_id}","mutationId":"{mutation_id}","preparedAt":"{prepared_at}","payloadHash":"{payload_hash}"}}"#
+        );
+        let compact = seal_fact(&permuted, &key);
+        let reescaped = compact.replace(r#""kind":"manual""#, r#""kind" : "\u006danual""#);
+        assert!(verified::<Preparation>(reescaped.as_bytes(), &verifying_key).is_ok());
+
+        for field in ["version", "backupId", "ledgerId", "mutationId", "kind", "preparedAt", "payloadHash", "signature"] {
+            let prefix = format!(r#""{field}":""#);
+            let start = frame.find(&prefix).unwrap() + prefix.len();
+            let mut tampered = frame.clone();
+            let replacement = if frame.as_bytes()[start] == b'A' { "B" } else { "A" };
+            tampered.replace_range(start..start + 1, replacement);
+            assert_invalid::<Preparation>(&tampered, &verifying_key);
+        }
+
+        for fact in [
+            preparation.replacen('{', r#"{"extra":"value","#, 1),
+            preparation.replacen('{', r#"{"kind":"manual","#, 1),
+            preparation.replace(r#""manual""#, "null"),
+            preparation.replace(r#""manual""#, r#"{"nested":"manual"}"#),
+        ] {
+            assert_invalid::<Preparation>(&seal_fact(&fact, &key), &verifying_key);
+        }
+        for seal in [
+            frame.replacen('{', r#"{"extra":"value","#, 1),
+            frame.replacen('{', &format!(r#"{{"fact":{preparation},"#), 1),
+            frame.replacen('{', r#"{"signature":"duplicate","#, 1),
+        ] {
+            assert_invalid::<Preparation>(&seal, &verifying_key);
+        }
+        let signature = STANDARD.encode(key.sign(preparation.as_bytes()).to_bytes());
+        assert_invalid::<Preparation>(&format!(r#"[{preparation},"{signature}"]"#), &verifying_key);
+
+        let tampered_certificate = certificate.replace(succeeded_at, prepared_at);
+        assert_invalid::<Success>(&tampered_certificate, &verifying_key);
+        fs::write(path, payload).unwrap();
+        let tampered_frame = frame.replace(prepared_at, succeeded_at);
+        append_frame(path, tampered_frame.as_bytes(), PREPARED_MAGIC).unwrap();
+        assert_eq!(inspect(path, &manifest).err().unwrap().code(), "BACKUP_INVALID");
+    }
 }

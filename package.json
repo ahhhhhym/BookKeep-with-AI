@@ -1,6 +1,6 @@
 {
   "name": "bookkeepai",
-  "version": "0.2.1",
+  "version": "1.0.0",
   "private": true,
   "description": "BookKeepAI 中文桌面 AI 辅助记账",
   "author": "BookKeepAI",
@@ -28,7 +28,10 @@
     "smoke:packaged": "node scripts/smoke-packaged.mjs",
     "verify:zip": "node scripts/verify-zip.mjs",
     "clean": "node scripts/clean.mjs",
-    "test:regression": "node scripts/regression.mjs"
+    "test:regression": "node scripts/regression.mjs",
+    "dev:renderer": "vite --config vite.config.ts",
+    "build:renderer:tauri": "node scripts/build-tauri-renderer.mjs",
+    "tauri:build": "npx --no-install tauri build"
   },
   "dependencies": {
     "better-sqlite3": "13.0.3",

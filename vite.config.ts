@@ -17,6 +17,9 @@ function cspPlugin(): Plugin {
     transformIndexHtml: {
       order: 'pre',
       handler(html, ctx) {
+        if (!ctx.server && process.env.BOOKKEEP_RUNTIME === 'tauri') {
+          return html.replace('<!--CSP-->', '');
+        }
         const policy = buildContentSecurityPolicy(ctx.server ? 'development' : 'production').replace("frame-ancestors 'none'; ", '');
         const meta = `<meta http-equiv="Content-Security-Policy" content="${policy}" />`;
         return html.replace('<!--CSP-->', meta);
