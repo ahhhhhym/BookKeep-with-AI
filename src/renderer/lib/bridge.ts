@@ -2,6 +2,7 @@
 
 import type { ApiResult, BookKeepApi } from '../../shared/api';
 import type { AppErrorPayload, ErrorCode } from '../../shared/errors';
+import { createTauriBookKeepApi, isTauriRuntime, type TauriInternalsLike } from './tauri-transport';
 
 export class BridgeError extends Error {
   readonly code: ErrorCode | 'BRIDGE_UNAVAILABLE';
@@ -26,9 +27,20 @@ const UNAVAILABLE: AppErrorPayload = {
   retryAfterMs: null,
 };
 
+let tauriCache: { internals: TauriInternalsLike; api: BookKeepApi } | null = null;
+
+export function resetBridgeCache(): void {
+  tauriCache = null;
+}
+
 export function getBridge(): BookKeepApi | null {
   if (typeof window === 'undefined') return null;
-  return window.bookkeep ?? null;
+  if (!isTauriRuntime(window)) return null;
+  const internals = window.__TAURI_INTERNALS__;
+  if (tauriCache?.internals === internals) return tauriCache.api;
+  const api = createTauriBookKeepApi(internals);
+  tauriCache = { internals, api };
+  return api;
 }
 
 export function bridgeAvailable(): boolean {

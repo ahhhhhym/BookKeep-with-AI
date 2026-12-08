@@ -8,8 +8,9 @@
   "include": [
     "tests/**/*.ts",
     "tests/**/*.tsx",
-    "src/**/*.ts",
-    "src/**/*.tsx",
+    "src/renderer/**/*.ts",
+    "src/renderer/**/*.tsx",
+    "src/shared/**/*.ts",
     "src/types/**/*.d.ts"
   ]
 }

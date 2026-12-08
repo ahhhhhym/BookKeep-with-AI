@@ -1,0 +1,41 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "BookKeepAI",
+  "version": "1.0.0",
+  "identifier": "ai.bookkeep.desktop",
+  "build": {
+    "frontendDist": "../dist/renderer",
+    "devUrl": "http://127.0.0.1:5273",
+    "beforeDevCommand": "npm run dev:renderer",
+    "beforeBuildCommand": "npm run build:renderer:tauri"
+  },
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "BookKeepAI",
+        "width": 1280,
+        "height": 800,
+        "minWidth": 640,
+        "minHeight": 480,
+        "resizable": true,
+        "create": false
+      }
+    ],
+    "security": {
+      "csp": "default-src 'none'; img-src 'self' data: http://bookkeep.localhost https://bookkeep.localhost bookkeep:; font-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; object-src 'none'; frame-src 'none'; script-src 'self'; style-src 'self'; connect-src 'none'"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["nsis"],
+    "icon": ["icons/icon.png", "icons/icon.ico"],
+    "windows": {
+      "nsis": {
+        "languages": ["SimpChinese", "English"],
+        "displayLanguageSelector": false,
+        "installMode": "currentUser"
+      }
+    }
+  }
+}

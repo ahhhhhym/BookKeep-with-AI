@@ -17,7 +17,10 @@ function cspPlugin(): Plugin {
     transformIndexHtml: {
       order: 'pre',
       handler(html, ctx) {
-        const policy = buildContentSecurityPolicy(ctx.server ? 'development' : 'production').replace("frame-ancestors 'none'; ", '');
+        if (!ctx.server) {
+          return html.replace('<!--CSP-->', '');
+        }
+        const policy = buildContentSecurityPolicy('development').replace("frame-ancestors 'none'; ", '');
         const meta = `<meta http-equiv="Content-Security-Policy" content="${policy}" />`;
         return html.replace('<!--CSP-->', meta);
       },

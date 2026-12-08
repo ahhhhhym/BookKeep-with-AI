@@ -320,7 +320,7 @@ export function SettingsPage({ ai: initialAi, secret: initialSecret, capabilitie
           entries={[
             ['应用', `BookKeepAI ${APP_VERSION}`],
             ['发行者', '瀚宇铭'],
-            ['第三方许可', 'Electron / React / Lucide（ISC + MIT）等，见随包 licenses 目录'],
+            ['第三方许可', 'Tauri / React / Lucide（ISC + MIT）等，见随包 licenses 目录'],
           ]}
         />
         <details className="subtle-disclosure">
