@@ -1,6 +1,7 @@
 pub mod appearance;
 mod backup;
 mod candidate_schema;
+mod dataset;
 mod db;
 mod desktop;
 pub mod envelope;
@@ -38,6 +39,7 @@ async fn bookkeep_ipc(window: WebviewWindow, channel: String, request: Value) ->
         || channel.starts_with("image.")
         || channel.starts_with("recognition.")
         || channel.starts_with("candidate.")
+        || channel.starts_with("dataset.")
         || channel == "window.openBillingDocs"
         || channel.starts_with("backup.")
         || matches!(channel.as_str(), "transaction.exportCsv" | "artifact.save")

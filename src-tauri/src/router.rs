@@ -1,4 +1,5 @@
 use crate::appearance::{load_appearance, save_appearance, ThemeSource};
+use crate::dataset::{self, Dataset};
 use crate::desktop::{CloseHandshake, CloseRequest, DesktopServices, NativeClose, BILLING_DOCS};
 use crate::envelope::{
     build_error_envelope, build_ok_envelope, extract_request_id, is_uuid_v4, safe_integer,
@@ -46,6 +47,8 @@ pub struct AppState {
     secrets: Arc<Mutex<SecretStore>>,
     recognition: Arc<RecognitionService>,
     recognition_startup_error: Option<AppError>,
+    dataset: Mutex<Option<Dataset>>,
+    dataset_dir_picker: Mutex<Box<dyn Fn() -> Option<PathBuf> + Send>>,
     review: ReviewService,
     review_activity: Mutex<ReviewActivityService>,
     secret_limiter: Mutex<RateLimiter>,
@@ -87,10 +90,23 @@ impl AppState {
             Box::new(DpapiEncryption),
         );
         let logs = layout.as_ref().map(|paths| paths.logs.clone());
+        let dataset = layout
+            .as_ref()
+            .zip(ledger.as_ref())
+            .and_then(|(layout, ledger)| {
+                ledger.assert_writable().ok()?;
+                Dataset::open(&layout.root, ledger.ledger_id(), ledger.epoch()).ok()
+            });
         Self {
             secrets: Arc::new(Mutex::new(secrets)),
             recognition: Arc::new(RecognitionService::default()),
             recognition_startup_error,
+            dataset: Mutex::new(dataset),
+            dataset_dir_picker: Mutex::new(Box::new(|| {
+                rfd::FileDialog::new()
+                    .set_title("选择数据集保存目录（将在其中建立独立导出文件夹）")
+                    .pick_folder()
+            })),
             review: ReviewService::default(),
             review_activity: Mutex::new(ReviewActivityService::default()),
             secret_limiter: Mutex::new(RateLimiter::new(SECRET_SUBMIT_RATE_LIMIT)),
@@ -151,6 +167,35 @@ impl AppState {
         }
         self.recognition.cancel_generation();
         let _ = RecognitionService::recover(ledger);
+        self.reconcile_dataset(ledger);
+    }
+
+    fn reconcile_dataset(&self, ledger: &LedgerStore) {
+        let (Some(layout), Ok(mut dataset)) = (&self.layout, self.dataset.lock()) else {
+            return;
+        };
+        if ledger.assert_writable().is_err() {
+            if let Some(old) = dataset.take() {
+                old.shutdown();
+            }
+            return;
+        }
+        if let Some(current) = dataset.as_ref().filter(|d| d.bound_to(ledger.ledger_id())) {
+            let _ = current.reset_epoch(ledger.epoch());
+            return;
+        }
+        if let Some(old) = dataset.take() {
+            old.shutdown();
+        }
+        *dataset = Dataset::open(&layout.root, ledger.ledger_id(), ledger.epoch()).ok();
+    }
+
+    fn require_dataset(&self) -> Result<Dataset, AppError> {
+        self.dataset
+            .lock()
+            .map_err(|_| AppError::unexpected())?
+            .clone()
+            .ok_or_else(|| AppError::new("RECOVERY_REQUIRED"))
     }
 
     pub(crate) fn authorize_image_drop(&self, paths: &[PathBuf]) {
@@ -197,6 +242,9 @@ impl AppState {
 
 impl Drop for AppState {
     fn drop(&mut self) {
+        if let Ok(Some(dataset)) = self.dataset.get_mut() {
+            dataset.shutdown();
+        }
         self.recognition.stop();
     }
 }
@@ -211,11 +259,7 @@ const fn rule(allow_null_epoch: bool, required_keys: &'static [&'static str]) ->
 }
 
 // Echo only names already published by the shared TypeScript IPC contract.
-const UNMIGRATED_CHANNELS: &[&str] = &[
-    "dataset.command",
-    "dataset.read",
-    "dataset.save",
-];
+const UNMIGRATED_CHANNELS: &[&str] = &[];
 
 fn not_implemented(channel: &str) -> AppError {
     let capability = UNMIGRATED_CHANNELS
@@ -266,10 +310,11 @@ pub(crate) fn dispatch_ipc_with_foreground(
     base.data_epoch = epoch.clone();
     drop(epoch);
     // Native picker and HTTPS may block, so neither runs while holding the ledger mutex.
-    if matches!(channel, "provider.probe" | "image.select" | "artifact.save" | "backup.select") {
+    if matches!(channel, "provider.probe" | "image.select" | "artifact.save" | "backup.select" | "dataset.save") {
         let result = match channel {
             "artifact.save" => dispatch_artifact_save(state, &raw_request, base.data_epoch.as_deref()),
             "backup.select" => dispatch_backup_select(state, &raw_request, base.data_epoch.as_deref()),
+            "dataset.save" => dispatch_dataset_save(state, &raw_request, base.data_epoch.as_deref()),
             _ => dispatch_long_running(state, channel, &raw_request, base.data_epoch.as_deref()),
         };
         if let Ok(ledger) = state.ledger.lock() {
@@ -301,8 +346,36 @@ pub(crate) fn dispatch_ipc_with_foreground(
             if Some(ledger.epoch()) != base.data_epoch.as_deref() {
                 state.post_restore(ledger);
                 base.data_epoch = Some(ledger.epoch().to_owned());
+            } else if channel == "backup.restore" && result.is_ok() {
+                state.reconcile_dataset(ledger);
             }
             result
+        })()
+    } else if matches!(channel, "dataset.read" | "dataset.command") {
+        (|| {
+            let reading = channel == "dataset.read";
+            let spec = if reading { rule(false, &["kind", "id"]) } else { mutation_rule(&["command"]) };
+            let request = validate_request(&spec, &raw_request, base.data_epoch.as_deref())?;
+            let payload = &raw_request["payload"];
+            let (valid, field) = if reading {
+                (dataset::valid_read(payload), "payload")
+            } else {
+                (dataset::valid_command(&payload["command"]), "payload.command")
+            };
+            if !valid {
+                return Err(AppError::new("FIELD_INVALID").with_field(field, "INVALID_DATASET_INPUT"));
+            }
+            let dataset = state.require_dataset()?;
+            let ledger = state.require_ledger(&mut ledger)?;
+            ledger.assert_writable()?;
+            if !dataset.current_for(ledger.ledger_id(), ledger.epoch()) {
+                return Err(AppError::new("RECOVERY_REQUIRED"));
+            }
+            if reading {
+                dataset.read(payload)
+            } else {
+                dataset.command(&payload["command"], mutation_id(&request)?, ledger, &state.secrets)
+            }
         })()
     } else if matches!(channel, "transaction.exportCsv" | "backup.artifact" | "backup.import") {
         (|| {
@@ -519,6 +592,62 @@ fn invalid_window_input() -> AppError {
 
 fn invalid_maintenance_input() -> AppError {
     AppError::new("FIELD_INVALID").with_field("payload", "INVALID_MAINTENANCE_INPUT")
+}
+
+fn dispatch_dataset_save(
+    state: &AppState,
+    raw: &Value,
+    epoch: Option<&str>,
+) -> Result<Value, AppError> {
+    let request = validate_request(&mutation_rule(&["artifactId"]), raw, epoch)?;
+    let artifact = &request.payload["artifactId"];
+    if !dataset::artifact_id(artifact) {
+        return Err(
+            AppError::new("FIELD_INVALID").with_field("payload.artifactId", "INVALID_ARTIFACT")
+        );
+    }
+    let epoch = epoch.ok_or_else(|| AppError::new("RECOVERY_REQUIRED"))?;
+    let (dataset, ledger_id) = {
+        let mut guard = state.ledger.lock().map_err(|_| AppError::unexpected())?;
+        let dataset = state.require_dataset()?;
+        let ledger = state.require_ledger(&mut guard)?;
+        if ledger.epoch() != epoch {
+            return Err(AppError::new("STALE_EPOCH"));
+        }
+        ledger.assert_writable()?;
+        if !dataset.current_for(ledger.ledger_id(), epoch) {
+            return Err(AppError::new("RECOVERY_REQUIRED"));
+        }
+        (dataset, ledger.ledger_id().to_owned())
+    };
+    let check_ledger = |ledger: &LedgerStore| {
+        if ledger.epoch() != epoch || ledger.ledger_id() != ledger_id {
+            return Err(AppError::new("STALE_EPOCH"));
+        }
+        ledger.assert_writable()
+    };
+    dataset.save(
+        artifact.as_str().unwrap(),
+        mutation_id(&request)?,
+        epoch,
+        || {
+            let chosen = {
+                let pick = state
+                    .dataset_dir_picker
+                    .lock()
+                    .map_err(|_| AppError::unexpected())?;
+                pick()
+            };
+            let mut guard = state.ledger.lock().map_err(|_| AppError::unexpected())?;
+            check_ledger(state.require_ledger(&mut guard)?)?;
+            Ok(chosen)
+        },
+        |publish| {
+            let mut guard = state.ledger.lock().map_err(|_| AppError::unexpected())?;
+            check_ledger(state.require_ledger(&mut guard)?)?;
+            publish()
+        },
+    )
 }
 
 fn dispatch_artifact_save(state: &AppState, raw: &Value, epoch: Option<&str>) -> Result<Value, AppError> {
@@ -1900,18 +2029,9 @@ mod tests {
 
     #[test]
     fn unmigrated_routes_never_succeed_or_reflect_untrusted_values() {
+        assert!(UNMIGRATED_CHANNELS.is_empty());
         let state = AppState::from_layout(None);
-        for channel in UNMIGRATED_CHANNELS {
-            let result = call(&state, channel, Value::Null, json!({"secret": "PRIVATE"}));
-            assert_eq!(result["ok"], false);
-            assert_eq!(result["error"]["code"], "NOT_IMPLEMENTED");
-            assert_eq!(
-                result["error"]["details"],
-                json!({"capability": channel, "step": "tauri-migration"})
-            );
-            assert!(!result.to_string().contains("PRIVATE"));
-        }
-        let result = call(&state, "PRIVATE", Value::Null, json!({}));
+        let result = call(&state, "PRIVATE", Value::Null, json!({"secret":"PRIVATE"}));
         assert_eq!(result["error"]["code"], "NOT_IMPLEMENTED");
         assert_eq!(result["error"]["details"]["capability"], "unknown");
         assert!(!result.to_string().contains("PRIVATE"));
@@ -1931,6 +2051,806 @@ mod tests {
             json!({"reason": "UNEXPECTED_FAILURE"})
         );
         assert!(!result.to_string().contains("PRIVATE"));
+    }
+
+    fn dataset_call(state: &AppState, command: Value) -> Value {
+        mutation(
+            state,
+            "dataset.command",
+            &epoch(state),
+            json!({"command":command}),
+            &Uuid::new_v4().to_string(),
+        )
+    }
+
+    fn dataset_read(state: &AppState, kind: &str, id: &Value) -> Value {
+        call(
+            state,
+            "dataset.read",
+            epoch(state),
+            json!({"kind":kind,"id":id}),
+        )
+    }
+
+    fn ok_data(reply: Value) -> Value {
+        assert_eq!(reply["ok"], true, "{reply}");
+        reply["data"].clone()
+    }
+
+    fn dataset_prepare_image(state: &AppState, index: u32) -> Value {
+        let source = state
+            .layout
+            .as_ref()
+            .unwrap()
+            .root
+            .join(format!("fixture-{index}.png"));
+        image::RgbImage::from_fn(24, 24, |x, y| image::Rgb([index as u8, x as u8, y as u8]))
+            .save(&source)
+            .unwrap();
+        state.authorize_image_drop(std::slice::from_ref(&source));
+        let epoch = epoch(state);
+        let tokens = ok_data(call(
+            state,
+            "image.drop",
+            epoch.clone(),
+            json!({"paths":[source]}),
+        ))["tokens"]
+            .clone();
+        let imported = ok_data(mutation(
+            state,
+            "image.import",
+            &epoch,
+            json!({"selectionTokens":tokens,"retention":"keep_original"}),
+            &Uuid::new_v4().to_string(),
+        ));
+        ok_data(mutation(
+            state,
+            "image.prepare",
+            &epoch,
+            json!({"imageAssetId":imported["results"][0]["asset"]["id"],
+            "expectedVersion":1,"crop":null,"masks":[],"retainOriginal":true}),
+            &Uuid::new_v4().to_string(),
+        ))
+    }
+
+    fn dataset_grant(state: &AppState, image: &Value, prior: &Value) -> Value {
+        ok_data(dataset_call(state,json!({"op":"consent","imageAssetId":image["id"],"preparedHash":image["preparedHash"],
+            "purpose":"dataset","decision":"grant","supersedesId":prior,"noticeVersion":"dataset-notice.v1",
+            "rights":dataset::tests::rights(),"runManifestHash":null})))["consentId"].clone()
+    }
+
+    fn dataset_sample(
+        state: &AppState,
+        index: u32,
+        transaction: &str,
+        verify_second: bool,
+    ) -> (Value, Value, Value) {
+        let image = dataset_prepare_image(state, index);
+        let consent = dataset_grant(state, &image, &Value::Null);
+        let registered = ok_data(dataset_call(
+            state,
+            json!({"op":"register","imageAssetId":image["id"],"preparedHash":image["preparedHash"],
+            "kind":"synthetic","consentId":consent,"predictionJobId":null,"primaryScene":"payment","secondaryScenes":["dim"],"relations":[]}),
+        ));
+        let id = registered["sampleId"].clone();
+        let labels = dataset::tests::labels(transaction);
+        let mut review = json!({"op":"label","id":id,"expectedVersion":1,"labels":labels,"annotator":"tester",
+            "reviewer":"other","reviewMode":"different_person","reason":"offline fixture","correctionOfLockedTest":false});
+        if verify_second {
+            review["reviewer"] = Value::Null;
+            review["reviewMode"] = Value::Null;
+            assert_eq!(ok_data(dataset_call(state, review.clone()))["version"], 2);
+            review["expectedVersion"] = json!(2);
+            review["reviewer"] = json!("tester");
+            review["reviewMode"] = json!("different_person");
+            assert_eq!(
+                dataset_call(state, review.clone())["error"]["details"]["reason"],
+                "REVIEW_IDENTITY"
+            );
+            review["reviewMode"] = json!("same_person");
+            review["labels"][0]["facts"]["name"]["reason"] = json!("changed truth");
+            assert_eq!(
+                dataset_call(state, review.clone())["error"]["details"]["reason"],
+                "SECOND_REVIEW_REQUIRED"
+            );
+            review["labels"] = labels;
+        }
+        ok_data(dataset_call(state, review));
+        (id, image, consent)
+    }
+
+    fn dataset_version(state: &AppState, ids: &[Value], tag: &str) -> Value {
+        ok_data(dataset_call(
+            state,
+            json!({"op":"version","tag":tag,"sampleIds":ids,"seed":17,"synonyms":{"早餐":["早饭"]},"synonymVersion":"1"}),
+        ))
+    }
+
+    fn dataset_export(state: &AppState, version: &Value) -> Value {
+        ok_data(dataset_call(
+            state,
+            json!({"op":"export","versionId":version,"sampleIds":null,"includeImages":true,
+            "purpose":"future_training","recipient":"offline","confirmed":true}),
+        ))
+    }
+
+    fn dataset_eval(version: &Value, split: &str, intent: &str) -> Value {
+        json!({"op":"evaluate","versionId":version,"scope":"framework","provider":"mock","split":split,"intent":intent,"seed":12,
+            "promptVersion":"bk-eval.s13.v1","possibleChargeAccepted":false,"fixture":null})
+    }
+
+    fn dataset_wait(state: &AppState, id: &Value) -> Value {
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(8);
+        loop {
+            let run = ok_data(dataset_read(state, "run", id));
+            if !matches!(run["status"].as_str(), Some("queued" | "processing")) {
+                return run;
+            }
+            assert!(std::time::Instant::now() < until, "{run}");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    fn dataset_dir(state: &AppState) -> PathBuf {
+        let ledger = state.ledger.lock().unwrap();
+        state
+            .layout
+            .as_ref()
+            .unwrap()
+            .root
+            .join("datasets")
+            .join(ledger.as_ref().unwrap().ledger_id())
+    }
+
+    #[test]
+    fn dataset_ipc_validates_envelopes_and_requires_healthy_storage() {
+        let state = AppState::from_layout(None);
+        let e = epoch(&state);
+        let command = json!({"op":"version","tag":"safe","sampleIds":[REQUEST_ID],"seed":0,"synonyms":{"constructor":["private"]},"synonymVersion":"1"});
+        for (channel, payload, path, code) in [
+            (
+                "dataset.read",
+                json!({"kind":"summary","id":REQUEST_ID}),
+                "payload",
+                "INVALID_DATASET_INPUT",
+            ),
+            (
+                "dataset.command",
+                json!({"command":command}),
+                "payload.command",
+                "INVALID_DATASET_INPUT",
+            ),
+            (
+                "dataset.save",
+                json!({"artifactId":"private"}),
+                "payload.artifactId",
+                "INVALID_ARTIFACT",
+            ),
+        ] {
+            let invalid = mutation(&state, channel, &e, payload.clone(), REQUEST_ID);
+            assert_eq!(invalid["error"]["code"], "FIELD_INVALID", "{invalid}");
+            assert_eq!(
+                invalid["error"]["fieldErrors"][0],
+                json!({"path":path,"code":code})
+            );
+            assert!(!invalid.to_string().contains("private"));
+            let no_epoch = mutation(&state, channel, &Value::Null, payload.clone(), REQUEST_ID);
+            assert_eq!(
+                no_epoch["error"]["fieldErrors"][0]["code"],
+                "EPOCH_REQUIRED"
+            );
+            if channel != "dataset.read" {
+                let no_mutation = call(&state, channel, e.clone(), payload);
+                assert_eq!(
+                    no_mutation["error"]["fieldErrors"][0]["code"],
+                    "MUTATION_ID_REQUIRED"
+                );
+            }
+        }
+        assert_eq!(
+            dataset_read(&state, "summary", &Value::Null)["error"]["code"],
+            "RECOVERY_REQUIRED"
+        );
+        assert_eq!(
+            dataset_call(&state, json!({"op":"submit","versionId":REQUEST_ID}))["error"]["code"],
+            "RECOVERY_REQUIRED"
+        );
+        assert_eq!(
+            mutation(
+                &state,
+                "dataset.save",
+                &e,
+                json!({"artifactId":REQUEST_ID}),
+                REQUEST_ID
+            )["error"]["code"],
+            "RECOVERY_REQUIRED"
+        );
+    }
+
+    #[test]
+    fn dataset_ipc_review_export_prepare_evaluate_align_withdraw_and_expire() {
+        let dir = TestDir::new();
+        let state = test_state(&dir);
+        let (a, image, _) = dataset_sample(&state, 1, "shared", true);
+        let (b, second_image, _) = dataset_sample(&state, 2, "shared", false);
+        let sample = ok_data(dataset_read(&state, "sample", &a));
+        assert_eq!(sample["sample"]["reviewStatus"], "reviewed");
+        assert_eq!(sample["history"].as_array().unwrap().len(), 3);
+        let version = dataset_version(&state, &[a.clone(), b.clone()], "v1");
+        let id = &version["versionId"];
+        let public = ok_data(dataset_read(&state, "version", id));
+        assert!(public.get("synonyms").is_none());
+        assert!(public["samples"][0].get("labels").is_none());
+        let validated = ok_data(dataset_call(
+            &state,
+            json!({"op":"validate","versionId":id}),
+        ));
+        assert_eq!(validated["valid"], true);
+        assert_eq!(validated["groupCount"], 1);
+        let export = dataset_export(&state, id);
+        let prepared = ok_data(dataset_call(
+            &state,
+            json!({"op":"prepare","versionId":id,"exportId":export["artifactId"],"adapterVersion":"future-training.v1"}),
+        ));
+        assert!(prepared["weights"].is_null());
+        assert_eq!(prepared["modelTrained"], false);
+        let checked = ok_data(dataset_call(
+            &state,
+            json!({"op":"validatePrepared","versionId":id,"artifactId":prepared["artifactId"],
+            "manifestHash":export["manifestHash"],"schemaVersion":"bk-dataset.v1"}),
+        ));
+        assert_eq!(checked["qualityPassed"], false);
+        for op in ["submit", "trainingStatus"] {
+            let denied = dataset_call(&state, json!({"op":op,"versionId":id}));
+            assert_eq!(denied["error"]["code"], "UNSUPPORTED");
+            assert_eq!(denied["error"]["retryable"], false);
+            assert_eq!(denied["error"]["details"], json!({"reason":"unsupported"}));
+            assert_eq!(
+                dataset_call(&state, json!({"op":op,"versionId":REQUEST_ID}))["error"]["code"],
+                "NOT_FOUND"
+            );
+        }
+        let mut evaluate = dataset_eval(id, "train", "development");
+        evaluate["fixture"] = json!("s13-hand-calculated.v1");
+        assert_eq!(
+            dataset_call(&state, evaluate.clone())["error"]["details"]["reason"],
+            "CLI_FIXTURE_ONLY"
+        );
+        evaluate["fixture"] = Value::Null;
+        let mut online = evaluate.clone();
+        online["provider"] = json!("deepseek");
+        online["possibleChargeAccepted"] = json!(true);
+        assert_eq!(
+            dataset_call(&state, online.clone())["error"]["code"],
+            "CONSENT_REQUIRED"
+        );
+        for prepared in [&image, &second_image] {
+            ok_data(dataset_call(
+                &state,
+                json!({"op":"consent","imageAssetId":prepared["id"],"preparedHash":prepared["preparedHash"],
+                "purpose":"recognition","decision":"grant","supersedesId":null,"noticeVersion":"dataset-notice.v1",
+                "rights":null,"runManifestHash":version["manifestHash"]}),
+            ));
+        }
+        let online = ok_data(dataset_call(&state, online));
+        let online = dataset_wait(&state, &online["runId"]);
+        for result in online["results"].as_array().unwrap() {
+            assert_eq!(result["errorCode"], "SECRET_REQUIRED");
+            assert_eq!(result["attempts"], 0);
+        }
+        let mock = ok_data(dataset_call(&state, evaluate.clone()));
+        let run = dataset_wait(&state, &mock["runId"]);
+        assert_eq!(run["adapterVersion"], "mock-empty.v1");
+        assert_eq!(run["results"][0]["predictions"], json!([]));
+        assert_eq!(run["results"][0]["attempts"], 1);
+        assert_eq!(run["runnerHash"].as_str().unwrap().len(), 64);
+
+        let dataset = state.require_dataset().unwrap();
+        let (requested, release) = dataset.install_delayed_test_provider();
+        let run = ok_data(dataset_call(&state, evaluate.clone()));
+        let run_id = &run["runId"];
+        requested
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        let active = ok_data(dataset_read(&state, "run", run_id));
+        assert_eq!(active["results"][0]["status"], "processing");
+        assert!(active["results"][0]["requestStartedAt"].is_string());
+        assert!(
+            state.ledger.try_lock().is_ok(),
+            "provider must not hold ledger mutex"
+        );
+        release.send(()).unwrap();
+        requested
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        release.send(()).unwrap();
+        let completed = dataset_wait(&state, run_id);
+        assert_eq!(completed["status"], "completed");
+        let blind = ok_data(dataset_read(&state, "blinded", run_id));
+        assert!(blind["pairPool"][0].get("positive").is_none());
+        assert!(blind["results"][0]["predictions"][0].get("name").is_none());
+        let alignment=[a.clone(),b.clone()].map(|id|json!({"sampleId":id,"predictionOrdinal":0,"labelId":"label","reason":"blind evidence"}));
+        let aligned = ok_data(dataset_call(
+            &state,
+            json!({"op":"align","runId":run_id,"alignment":alignment,"reviewer":"blind reviewer",
+            "blindConfirmed":true,"duplicatePredictions":[]}),
+        ));
+        let metrics = aligned["report"]["metrics"].as_array().unwrap();
+        for key in [
+            "item_acceptable",
+            "unknown_fill_rate",
+            "duplicate_precision",
+            "duplicate_recall",
+        ] {
+            let m = metrics
+                .iter()
+                .find(|m| m["key"] == key && m["scene"] == "all")
+                .unwrap();
+            assert_eq!(m["value"], 1.0, "{m}");
+            assert!(m["wilson95"].is_array());
+        }
+
+        let run = ok_data(dataset_call(&state, evaluate));
+        requested
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        assert_eq!(
+            ok_data(dataset_call(
+                &state,
+                json!({"op":"cancel","runId":run["runId"]})
+            ))["status"],
+            "cancelled"
+        );
+        assert_eq!(
+            dataset_wait(&state, &run["runId"])["results"][0]["errorCode"],
+            "CANCELLED"
+        );
+
+        let root = dataset_dir(&state);
+        let withdrawn = ok_data(dataset_call(
+            &state,
+            json!({"op":"withdraw","sampleId":a,"reason":"offline check"}),
+        ));
+        assert_eq!(withdrawn["localDeleted"], true);
+        assert_eq!(withdrawn["externalCopies"], "unknown");
+        assert!(!root
+            .join(format!(
+                "images/{}.png",
+                image["preparedHash"].as_str().unwrap()
+            ))
+            .exists());
+        for artifact in [&export["artifactId"], &prepared["artifactId"]] {
+            assert!(!root
+                .join("artifacts")
+                .join(artifact.as_str().unwrap())
+                .exists());
+        }
+        let summary = ok_data(dataset_read(&state, "summary", &Value::Null));
+        assert_eq!(summary["exports"][0]["status"], "withdrawn");
+        assert_eq!(summary["versions"][0]["status"], "withdrawn");
+        assert!(summary["withdrawals"][0].get("preparedHash").is_none());
+        assert_eq!(
+            dataset_call(
+                &state,
+                json!({"op":"export","versionId":id,"sampleIds":null,"includeImages":false,
+            "purpose":"evaluation","recipient":"offline","confirmed":true})
+            )["error"]["code"],
+            "DATASET_WITHDRAWN"
+        );
+
+        drop(state);
+        let state_file = root.join("state.json");
+        let mut persisted: Value =
+            serde_json::from_slice(&std::fs::read(&state_file).unwrap()).unwrap();
+        let saved = persisted["samples"][b.as_str().unwrap()]
+            .as_array_mut()
+            .unwrap()
+            .last_mut()
+            .unwrap();
+        saved["rights"]["retainUntil"] = json!("2000-01-01");
+        std::fs::write(&state_file, serde_json::to_vec(&persisted).unwrap()).unwrap();
+        let reopened = test_state(&dir);
+        let summary = ok_data(dataset_read(&reopened, "summary", &Value::Null));
+        assert_eq!(summary["samples"], json!([]));
+        assert_eq!(summary["withdrawals"].as_array().unwrap().len(), 2);
+        assert!(root.join("withdrawals.json").is_file());
+    }
+
+    #[test]
+    fn dataset_locked_contacts_survive_reload_and_link_invalidates_versions() {
+        let dir = TestDir::new();
+        let state = test_state(&dir);
+        let ids: Vec<_> = (0..50)
+            .map(|i| dataset_sample(&state, i, &format!("fixture-{i}"), false).0)
+            .collect();
+        let version = dataset_version(&state, &ids, "lock");
+        let id = &version["versionId"];
+        let v = ok_data(dataset_read(&state, "version", id));
+        let locked = ids
+            .iter()
+            .find(|s| v["splits"][s.as_str().unwrap()] == "test")
+            .unwrap();
+        let dev = ids
+            .iter()
+            .find(|s| v["splits"][s.as_str().unwrap()] == "dev")
+            .unwrap();
+        assert_eq!(
+            dataset_read(&state, "sample", locked)["error"]["code"],
+            "DATASET_LOCKED"
+        );
+        assert_eq!(
+            dataset_call(&state, dataset_eval(id, "test", "development"))["error"]["code"],
+            "DATASET_LOCKED"
+        );
+        assert_eq!(
+            dataset_call(
+                &state,
+                json!({"op":"export","versionId":id,"sampleIds":[locked],"includeImages":false,
+            "purpose":"evaluation","recipient":"offline","confirmed":true})
+            )["error"]["code"],
+            "DATASET_LOCKED"
+        );
+        let test = ok_data(dataset_call(&state, dataset_eval(id, "test", "final")));
+        let test_result = dataset_wait(&state, &test["runId"]);
+        assert!(test_result["results"][0].get("predictions").is_none());
+        let root = dataset_dir(&state);
+        let contact = root.join("test-contacts.json");
+        let before = std::fs::read(&contact).unwrap();
+        ok_data(dataset_call(
+            &state,
+            json!({"op":"contaminate","versionId":id,"reason":"test exposure"}),
+        ));
+        let after = std::fs::read(&contact).unwrap();
+        assert_ne!(before, after);
+        let contacts: Value = serde_json::from_slice(&after).unwrap();
+        let keys = contacts["keys"].as_array().unwrap();
+        assert!(keys.len() >= 14 && keys.windows(2).all(|p| p[0].as_str() < p[1].as_str()));
+        drop(state);
+        let state = test_state(&dir);
+        assert_eq!(
+            dataset_call(&state, dataset_eval(id, "test", "final"))["error"]["code"],
+            "DATASET_LOCKED"
+        );
+        assert_eq!(std::fs::read(&contact).unwrap(), after);
+        let linked = ok_data(dataset_call(
+            &state,
+            json!({"op":"link","ids":[locked,dev],"relation":"same receipt","reason":"discovered relation"}),
+        ));
+        assert_eq!(linked["leakage"], true);
+        assert_eq!(
+            dataset_read(&state, "version", id)["error"]["code"],
+            "DATASET_INVALID"
+        );
+        assert_eq!(
+            ok_data(dataset_read(&state, "run", &test["runId"]))["invalidReason"],
+            "TEST_CONTAMINATED"
+        );
+    }
+
+    #[test]
+    fn dataset_save_verifies_external_copies_cancellation_and_idempotency() {
+        let dir = TestDir::new();
+        let state = Arc::new(AppState::from_layout(Some(StorageLayout::at(
+            dir.0.join("private"),
+        ))));
+        let (id, _, _) = dataset_sample(&state, 1, "export", false);
+        let v = dataset_version(&state, &[id], "v");
+        let artifact = dataset_export(&state, &v["versionId"]);
+        let id = &artifact["artifactId"];
+        let epoch = epoch(&state);
+        let save = |id: &Value, mutation_id: &str| {
+            mutation(
+                &state,
+                "dataset.save",
+                &epoch,
+                json!({"artifactId":id}),
+                mutation_id,
+            )
+        };
+        *state.dataset_dir_picker.lock().unwrap() = Box::new(|| None);
+        assert_eq!(ok_data(save(id, REQUEST_ID)), json!({"saved":false}));
+        let root = state.layout.as_ref().unwrap().root.clone();
+        for forbidden in [root.clone(), root.join("datasets")] {
+            *state.dataset_dir_picker.lock().unwrap() = Box::new(move || Some(forbidden.clone()));
+            assert_eq!(save(id, REQUEST_ID)["error"]["code"], "PERMISSION_DENIED");
+        }
+        let outside = dir.0.join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        let chosen = outside.clone();
+        let (started, seen) = std::sync::mpsc::channel();
+        let (release, proceed) = std::sync::mpsc::channel();
+        *state.dataset_dir_picker.lock().unwrap() = Box::new(move || {
+            started.send(()).unwrap();
+            proceed
+                .recv_timeout(std::time::Duration::from_secs(8))
+                .unwrap();
+            Some(chosen.clone())
+        });
+        let first = {
+            let (state, epoch, id) = (state.clone(), epoch.clone(), id.clone());
+            std::thread::spawn(move || {
+                mutation(
+                    &state,
+                    "dataset.save",
+                    &epoch,
+                    json!({"artifactId":id}),
+                    REQUEST_ID,
+                )
+            })
+        };
+        seen.recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        assert!(
+            state.ledger.try_lock().is_ok(),
+            "picker must not hold ledger mutex"
+        );
+        assert_eq!(dataset_read(&state, "summary", &Value::Null)["ok"], true);
+        assert_eq!(
+            save(id, &Uuid::new_v4().to_string())["error"]["code"],
+            "STATE_CONFLICT"
+        );
+        assert_eq!(
+            save(&json!(Uuid::new_v4()), REQUEST_ID)["error"]["code"],
+            "IDEMPOTENCY_CONFLICT"
+        );
+        release.send(()).unwrap();
+        assert_eq!(ok_data(first.join().unwrap()), json!({"saved":true}));
+        assert_eq!(ok_data(save(id, REQUEST_ID)), json!({"saved":true}));
+        assert_eq!(
+            save(&json!(Uuid::new_v4()), REQUEST_ID)["error"]["code"],
+            "IDEMPOTENCY_CONFLICT"
+        );
+        let target = outside.join(format!("BookKeepAI-dataset-{}", id.as_str().unwrap()));
+        let manifest: Value =
+            serde_json::from_slice(&std::fs::read(target.join("manifest.json")).unwrap()).unwrap();
+        for file in manifest["files"].as_array().unwrap() {
+            use sha2::{Digest, Sha256};
+            let bytes = std::fs::read(target.join(file["path"].as_str().unwrap())).unwrap();
+            assert_eq!(file["bytes"], bytes.len());
+            assert_eq!(file["sha256"], format!("{:x}", Sha256::digest(&bytes)));
+        }
+
+        let source = dataset_dir(&state)
+            .join("artifacts")
+            .join(id.as_str().unwrap())
+            .join("samples.jsonl");
+        let mut corrupted = std::fs::read(&source).unwrap();
+        corrupted[0] ^= 1;
+        std::fs::write(&source, corrupted).unwrap();
+        let another = dir.0.join("another");
+        std::fs::create_dir(&another).unwrap();
+        let chosen = another.clone();
+        *state.dataset_dir_picker.lock().unwrap() = Box::new(move || Some(chosen.clone()));
+        assert_eq!(
+            save(id, &Uuid::new_v4().to_string())["error"]["code"],
+            "HASH_MISMATCH"
+        );
+        assert_eq!(
+            std::fs::read_dir(another).unwrap().count(),
+            0,
+            "failed publication must clean staging"
+        );
+    }
+
+    fn dataset_restore(state: &AppState, id: &Value) -> Value {
+        let old = epoch(state);
+        let token = ok_data(call(
+            state,
+            "backup.restore",
+            old.clone(),
+            json!({"mode":"preview","backupId":id}),
+        ));
+        let reply = mutation(
+            state,
+            "backup.restore",
+            &old,
+            json!({"mode":"commit","restoreToken":token["restoreToken"],
+            "currentDataWillBeReplaced":true}),
+            &Uuid::new_v4().to_string(),
+        );
+        assert_eq!(reply["ok"], true, "{reply}");
+        assert_ne!(reply["dataEpoch"], old);
+        reply
+    }
+
+    #[test]
+    fn dataset_restores_epoch_and_switches_ledger_outside_backup_generations() {
+        let dir = TestDir::new();
+        let state = test_state(&dir);
+        let (id, image, old_consent) = dataset_sample(&state, 1, "kept", false);
+        let (removed, _, _) = dataset_sample(&state, 2, "withdrawn", false);
+        let version = dataset_version(&state, std::slice::from_ref(&id), "before restore");
+        let export = dataset_export(&state, &version["versionId"]);
+        ok_data(dataset_call(
+            &state,
+            json!({"op":"withdraw","sampleId":removed,"reason":"before backup"}),
+        ));
+        let root = dataset_dir(&state);
+        let withdrawals = std::fs::read(root.join("withdrawals.json")).unwrap();
+        let contacts = std::fs::read(root.join("test-contacts.json")).unwrap();
+        let backup = ok_data(mutation(
+            &state,
+            "backup.create",
+            &epoch(&state),
+            json!({"kind":"manual","containsPrivateDataAcknowledged":true}),
+            REQUEST_ID,
+        ));
+        let backup_id = &backup["record"]["id"];
+        let archive = dir
+            .0
+            .join("backups")
+            .join(format!("{}.bkdb", backup_id.as_str().unwrap()));
+        let db = rusqlite::Connection::open_with_flags(
+            &archive,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        let manifest: String = db
+            .query_row("SELECT payload_json FROM backup_manifest", [], |r| r.get(0))
+            .unwrap();
+        let manifest: Value = serde_json::from_str(&manifest).unwrap();
+        assert!(manifest["files"].as_array().unwrap().iter().all(|f| {
+            let path = f["path"].as_str().unwrap();
+            !path.contains("datasets/")
+                && !path.contains("withdrawals.json")
+                && !path.contains("test-contacts.json")
+                && !path.contains(export["artifactId"].as_str().unwrap())
+        }));
+        drop(db);
+
+        let eval = dataset_eval(&version["versionId"], "train", "development");
+        let dataset = state.require_dataset().unwrap();
+        let (requested, _release) = dataset.install_delayed_test_provider();
+        let run = ok_data(dataset_call(&state, eval));
+        requested
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        let outside = TestDir::new();
+        let chosen = outside.0.clone();
+        let (opened, dialog) = std::sync::mpsc::channel();
+        let (resume, picked) = std::sync::mpsc::channel();
+        *state.dataset_dir_picker.lock().unwrap() = Box::new(move || {
+            opened.send(()).unwrap();
+            picked.recv_timeout(std::time::Duration::from_secs(8)).unwrap();
+            Some(chosen.clone())
+        });
+        std::thread::scope(|scope| {
+            let save = scope.spawn(|| {
+                mutation(&state, "dataset.save", &epoch(&state),
+                    json!({"artifactId":export["artifactId"]}), &Uuid::new_v4().to_string())
+            });
+            dialog.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+            dataset_restore(&state, backup_id);
+            resume.send(()).unwrap();
+            assert_eq!(save.join().unwrap()["error"]["code"], "STALE_EPOCH");
+        });
+        assert_eq!(std::fs::read_dir(&outside.0).unwrap().count(), 0);
+        assert_eq!(dataset_dir(&state), root);
+        assert_eq!(
+            std::fs::read(root.join("withdrawals.json")).unwrap(),
+            withdrawals
+        );
+        assert_eq!(
+            std::fs::read(root.join("test-contacts.json")).unwrap(),
+            contacts
+        );
+        assert_eq!(
+            ok_data(dataset_read(&state, "run", &run["runId"]))["invalidReason"],
+            "STALE_EPOCH"
+        );
+        assert_eq!(
+            dataset_read(&state, "sample", &id)["error"]["code"],
+            "CONSENT_REQUIRED"
+        );
+        assert_eq!(
+            dataset_call(
+                &state,
+                json!({"op":"reauthorize","sampleId":id,"expectedVersion":2,"consentId":old_consent})
+            )["error"]["code"],
+            "CONSENT_REQUIRED"
+        );
+        let consent = dataset_grant(&state, &image, &old_consent);
+        assert_eq!(
+            ok_data(dataset_call(
+                &state,
+                json!({"op":"reauthorize","sampleId":id,"expectedVersion":2,"consentId":consent})
+            ))["version"],
+            3
+        );
+
+        let external = TestDir::new();
+        let portable = external.0.join("portable.bkdb");
+        let chosen = portable.clone();
+        *state.artifact_picker.lock().unwrap() = Box::new(move |_| Some(chosen.clone()));
+        let artifact = ok_data(call(
+            &state,
+            "backup.artifact",
+            epoch(&state),
+            json!({"backupId":backup_id}),
+        ));
+        assert_eq!(
+            ok_data(mutation(
+                &state,
+                "artifact.save",
+                &epoch(&state),
+                json!({"artifactId":artifact["artifactId"]}),
+                &Uuid::new_v4().to_string()
+            ))["saved"],
+            true
+        );
+        let destination =
+            AppState::from_layout(Some(StorageLayout::at(external.0.join("destination"))));
+        let original = dataset_dir(&destination);
+        *destination.backup_picker.lock().unwrap() = Box::new(move || Some(portable.clone()));
+        let token = ok_data(call(
+            &destination,
+            "backup.select",
+            epoch(&destination),
+            json!({}),
+        ));
+        let imported = ok_data(mutation(
+            &destination,
+            "backup.import",
+            &epoch(&destination),
+            json!({"selectionToken":token["selectionToken"],"containsPrivateDataAcknowledged":true}),
+            REQUEST_ID,
+        ));
+        dataset_restore(&destination, &imported["backupId"]);
+        let restored = dataset_dir(&destination);
+        assert_ne!(original, restored);
+        assert_eq!(restored.file_name(), root.file_name());
+        assert!(restored.join("state.json").is_file());
+        assert!(original.join("state.json").is_file());
+        assert_eq!(
+            ok_data(dataset_read(&destination, "summary", &Value::Null))["samples"],
+            json!([])
+        );
+    }
+
+    #[test]
+    fn dataset_waits_for_healthy_ledger_before_startup() {
+        use crate::db::active_pointer::read_active_pointer;
+        let dir = TestDir::new();
+        let state = test_state(&dir);
+        let layout = state.layout.as_ref().unwrap().clone();
+        let backup = ok_data(mutation(
+            &state,
+            "backup.create",
+            &epoch(&state),
+            json!({"kind":"manual","containsPrivateDataAcknowledged":true}),
+            REQUEST_ID,
+        ));
+        let store_file = dataset_dir(&state).join("state.json");
+        drop(state);
+        let prior = std::fs::read(&store_file).unwrap();
+        let pointer = read_active_pointer(&layout).unwrap().unwrap();
+        let db = rusqlite::Connection::open(pointer.database_path(&layout)).unwrap();
+        db.execute(
+            "UPDATE app_meta SET migration_state='recovery_required'",
+            [],
+        )
+        .unwrap();
+        drop(db);
+        let recovered = AppState::from_layout(Some(layout.clone()));
+        assert!(recovered.dataset.lock().unwrap().is_none());
+        assert_eq!(
+            dataset_read(&recovered, "summary", &Value::Null)["error"]["code"],
+            "RECOVERY_REQUIRED"
+        );
+        assert_eq!(std::fs::read(store_file).unwrap(), prior);
+        // Restore takes a pre-restore backup, which requires a writable ledger.
+        // Clear the synthetic recovery flag while retaining the process with no dataset.
+        let db = rusqlite::Connection::open(pointer.database_path(&layout)).unwrap();
+        db.execute("UPDATE app_meta SET migration_state='clean'", []).unwrap();
+        drop(db);
+        let healthy = LedgerStore::open(&layout).unwrap();
+        assert!(healthy.assert_writable().is_ok());
+        *recovered.ledger.lock().unwrap() = Some(healthy);
+        dataset_restore(&recovered, &backup["record"]["id"]);
+        assert_eq!(
+            ok_data(dataset_read(&recovered, "summary", &Value::Null))["samples"],
+            json!([])
+        );
     }
 
     fn mutation(state: &AppState, channel: &str, epoch: &Value, input: Value, id: &str) -> Value {
