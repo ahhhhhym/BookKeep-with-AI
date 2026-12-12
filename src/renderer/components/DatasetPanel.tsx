@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useState } from 'react';
-import { DATASET_NOTICE, DATASET_SCHEMA, FIELDS, type DatasetCommand, type DatasetSummary, type Label, type Metric, type Rights, type Sample, type Split } from '../../shared/dataset';
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import { DATASET_NOTICE, DATASET_SCHEMA, FIELDS, validateLabels, type DatasetCommand, type DatasetSummary, type Label, type Metric, type Rights, type Sample, type Split } from '../../shared/dataset';
 import type { Asset, Job, JobList } from '../../shared/imports';
 import type { CategoryView } from '../../shared/entities';
 import { call } from '../lib/bridge';
@@ -14,8 +14,21 @@ export function DatasetPanel() {
     const [rightsChecked, setRightsChecked] = useState(false), [redactionChecked, setRedactionChecked] = useState(false), [datasetChecked, setDatasetChecked] = useState(false), [future, setFuture] = useState(false), [images, setImages] = useState(false);
     const [consentId, setConsentId] = useState<string | null>(null), [kind, setKind] = useState<'real' | 'synthetic'>('real'), [scene, setScene] = useState('单笔支付详情');
     const [jobs, setJobs] = useState<Job[]>([]), [predictionJobId, setPredictionJobId] = useState<string | null>(null);
-    const [sample, setSample] = useState<Sample | null>(null), [history, setHistory] = useState<Sample[]>([]), [labels, setLabels] = useState<Label[]>([]), [categories, setCategories] = useState<CategoryView[]>([]);
-    const [labelText, setLabelText] = useState('[]');
+    const [sample, setSample] = useState<Sample | null>(null), [history, setHistory] = useState<Sample[]>([]), [categories, setCategories] = useState<CategoryView[]>([]);
+    const [labelText, setLabelText] = useState<string | null>(null);
+    const { labels, labelError } = useMemo(() => {
+        if (labelText === null) return { labels: null, labelError: null };
+        if (!labelText.trim()) return { labels: null, labelError: '标签已清空。请填写标签，或明确标为无交易。' };
+        try {
+            const raw: unknown = JSON.parse(labelText);
+            const labels = validateLabels(raw, categories.map(c => c.id));
+            return { labels, labelError: null };
+        } catch (error) {
+            return { labels: null, labelError: error instanceof SyntaxError
+                ? '标签 JSON 不完整，请检查括号、引号和逗号。'
+                : '请填写有效的标签数组，检查每笔的编号、金额、分类和证据。' };
+        }
+    }, [labelText, categories]);
     const [amount, setAmount] = useState(''), [date, setDate] = useState(''), [time, setTime] = useState(''), [item, setItem] = useState(''), [category, setCategory] = useState(''), [transactionKind, setTransactionKind] = useState<Label['value']['transactionKind']>('expense');
     const [transactionId, setTransactionId] = useState(''), [reason, setReason] = useState(''), [relation, setRelation] = useState(''), [selected, setSelected] = useState<string[]>([]), [tag, setTag] = useState(''), [seed, setSeed] = useState('13');
     const [versionId, setVersionId] = useState(''), [split, setSplit] = useState<Split>('dev'), [upload, setUpload] = useState(false), [charge, setCharge] = useState(false), [runId, setRunId] = useState(''), [alignment, setAlignment] = useState('[]');
@@ -38,7 +51,7 @@ export function DatasetPanel() {
     const loadSample = async (id: string) => { const r = await call(api => api.dataset.read({ kind: 'sample', id })) as {
         sample: Sample;
         history: Sample[];
-    }; setSample(r.sample); setLabels(r.sample.labels ?? []); setLabelText(JSON.stringify(r.sample.labels ?? [], null, 2)); setHistory(r.history); };
+    }; setSample(r.sample); setLabelText(r.sample.labels === null ? null : JSON.stringify(r.sample.labels, null, 2)); setHistory(r.history); };
     const grant = async () => {
         if (!asset?.preparedHash || !source || !license || !person || !recipient || !until || !rightsChecked || !redactionChecked || !datasetChecked)
             throw new Error('LOCAL_FORM');
@@ -48,6 +61,8 @@ export function DatasetPanel() {
         setConsentId(r.consentId as string);
     };
     const addLabel = () => {
+        if (labelError) return;
+        const previous = labels ?? [];
         const fen = amount === '' ? null : /^\d+(\.\d{1,2})?$/.test(amount) ? Number(amount.split('.')[0]) * 100 + Number((amount.split('.')[1] ?? '').padEnd(2, '0')) : NaN;
         if (!Number.isSafeInteger(fen ?? 1) || (time && !date)) {
             setError('金额最多两位小数；填写时间时必须同时有完整日期。');
@@ -55,9 +70,8 @@ export function DatasetPanel() {
         }
         const fields = { amountFen: fen, occurredDate: date || null, name: item || null, categoryId: category || null };
         const value: Label['value'] = { ...fields, occurredTime: time || null, timePrecision: date ? (time ? 'minute' : 'date') : 'unknown', merchant: null, transactionKind, amountBasis: 'line_payment', groupKey: null, lineItems: [], evidence: FIELDS.filter(f => fields[f] !== null).map(field => ({ field, text: String(fields[field]), region: null, source: 'human' })), missingFields: FIELDS.filter(f => fields[f] === null), warnings: transactionKind && transactionKind !== 'expense' ? [{ code: 'NON_EXPENSE', message: '人工确认非支出', field: 'transactionKind' }] : [], confidence: null };
-        const label: Label = { labelId: crypto.randomUUID(), ordinal: labels.length, transactionId: transactionId || crypto.randomUUID(), value, facts: Object.fromEntries(FIELDS.map(f => [f, { status: fields[f] === null ? 'unknown' : 'known', reason: fields[f] === null ? 'not_visible' : 'prepared图可见，经人工标注', basisRef: null }])) as Label['facts'] };
-        setLabels([...labels, label]);
-        setLabelText(JSON.stringify([...labels, label], null, 2));
+        const label: Label = { labelId: crypto.randomUUID(), ordinal: previous.length, transactionId: transactionId || crypto.randomUUID(), value, facts: Object.fromEntries(FIELDS.map(f => [f, { status: fields[f] === null ? 'unknown' : 'known', reason: fields[f] === null ? 'not_visible' : 'prepared图可见，经人工标注', basisRef: null }])) as Label['facts'] };
+        setLabelText(JSON.stringify([...previous, label], null, 2));
         setAmount('');
         setItem('');
         setTransactionId('');
@@ -121,17 +135,26 @@ export function DatasetPanel() {
         {sample ? <div><h3>人工标注 {sample.id.slice(0, 8)} v{sample.version}</h3><ImagePreview asset={{ id: sample.imageAssetId }}/>
           <p className="tiny">每个独立支付添加一笔。不可见字段留空=unknown；人类外部补充值请在高级标签中标为assisted。商户不能代替购买物。未标注与确认无交易分开。</p>
           <div className="grid-2"><label>实付人民币元（未知留空）<input value={amount} onChange={e => setAmount(e.target.value)}/></label><label>完整日期（缺年留空）<input type="date" value={date} onChange={e => setDate(e.target.value)}/></label><label>精确时间（未知留空）<input type="time" value={time} onChange={e => setTime(e.target.value)}/></label><label>购买物/服务<input value={item} onChange={e => setItem(e.target.value)}/></label><label>分类<select aria-label="分类" value={category} onChange={e => setCategory(e.target.value)}><option value="">未知</option>{categories.map(c => <option key={c.id} value={c.id}>{c.name}</option>)}</select></label><label>交易状态<select aria-label="交易状态" value={transactionKind ?? ''} onChange={e => setTransactionKind(e.target.value as typeof transactionKind || null)}>{['expense', 'refund', 'transfer', 'income', 'failed', 'closed', ''].map(s => <option key={s} value={s}>{s || '未知'}</option>)}</select></label><label>匿名交易关联ID（新交易可留空）<input value={transactionId} onChange={e => setTransactionId(e.target.value)}/></label></div>
-          <button className="button" disabled={busy} onClick={addLabel}>加入一笔人工真值</button>{' '}<button className="button" disabled={busy} onClick={() => { setLabels([]); setLabelText('[]'); }}>明确标为无交易（空数组）</button>
-          <details><summary>标签与证据JSON（多笔、unknown/assisted、合计关系）</summary><textarea aria-label="人工标签JSON" rows={12} value={labelText} onChange={e => { setLabelText(e.target.value); try {
-            setLabels(JSON.parse(e.target.value));
-            setError(null);
-        }
-        catch {
-            setError('标签JSON暂未完整，请完成后保存。');
-        } }}/></details>
-          <p>当前标签：{labels.length}笔；原AI预测{sample.predictionAvailable ? '已冻结' : '无来源，不能当零检出'}。</p>
-          <button className="button" disabled={busy || !person || !reason} onClick={() => void task(async () => { await command({ op: 'label', id: sample.id, expectedVersion: sample.version, labels: JSON.parse(labelText), annotator: person, reviewer: null, reviewMode: null, reason, correctionOfLockedTest: false }); await loadSample(sample.id); })}>保存人工标签/纠错版本</button>{' '}
-          <button className="button" disabled={busy || sample.reviewStatus !== 'labelled' || !person || !reason} onClick={() => void task(async () => { await command({ op: 'label', id: sample.id, expectedVersion: sample.version, labels: JSON.parse(labelText), annotator: sample.annotator!, reviewer: person, reviewMode: person === sample.annotator ? 'same_person' : 'different_person', reason, correctionOfLockedTest: false }); await loadSample(sample.id); })}>完成第二次人工复核（同人会明示记录）</button>
+          <button className="button" disabled={busy || !!labelError || labels?.length === 100} onClick={addLabel}>加入一笔人工真值</button>{' '}
+          <button className="button" disabled={busy} onClick={() => setLabelText('[]')}>明确标为无交易（空数组）</button>
+          <details><summary>标签与证据JSON（多笔、unknown/assisted、合计关系）</summary>
+            <textarea aria-label="人工标签JSON" rows={12} disabled={busy} aria-invalid={!!labelError}
+              value={labelText ?? ''} onChange={e => setLabelText(e.target.value)} />
+          </details>
+          {labelError && <p role="alert" className="error-line">{labelError}</p>}
+          <p>当前标签：{labels === null ? (labelError ? '待修正' : '未标注') : labels.length ? `${labels.length}笔` : '明确无交易'}；原AI预测{sample.predictionAvailable ? '已冻结' : '无来源，不能当零检出'}。</p>
+          <button className="button" disabled={busy || !labels || !person || !reason} onClick={() => {
+            if (labels) void task(async () => {
+              await command({ op: 'label', id: sample.id, expectedVersion: sample.version, labels, annotator: person, reviewer: null, reviewMode: null, reason, correctionOfLockedTest: false });
+              await loadSample(sample.id);
+            });
+          }}>保存人工标签/纠错版本</button>{' '}
+          <button className="button" disabled={busy || !labels || sample.reviewStatus !== 'labelled' || !person || !reason} onClick={() => {
+            if (labels) void task(async () => {
+              await command({ op: 'label', id: sample.id, expectedVersion: sample.version, labels, annotator: sample.annotator!, reviewer: person, reviewMode: person === sample.annotator ? 'same_person' : 'different_person', reason, correctionOfLockedTest: false });
+              await loadSample(sample.id);
+            });
+          }}>完成第二次人工复核（同人会明示记录）</button>
           <p className="tiny">保留历史：{history.map(s => `v${s.version} ${s.reason}`).join('；')}</p>
         </div> : null}
         <label>近似图/订单匿名关联（疑似也按同组隔离）<input value={relation} onChange={e => setRelation(e.target.value)}/></label><button className="button" disabled={busy || !selected.length || !relation || !reason} onClick={() => void task(async () => { await command({ op: 'link', ids: selected, relation, reason }); })}>关联所选样本</button>

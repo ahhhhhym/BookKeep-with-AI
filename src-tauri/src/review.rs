@@ -1,3 +1,5 @@
+pub(crate) mod validation;
+
 use crate::candidate_schema::calendar_date;
 use crate::envelope::{safe_integer, AppError, MAX_SAFE_INTEGER};
 use crate::ledger::store::{
@@ -5,9 +7,10 @@ use crate::ledger::store::{
 };
 use crate::ledger::{iso_utc, now_millis};
 use crate::recognition::{
-    audit_diff, find_duplicate_matches, parse_json, transaction, uuid, Scope, TokenCodec,
+    audit_diff, find_duplicate_matches, parse_json, transaction, uuid, Scope,
     CORE_FIELDS,
 };
+use crate::tokens::TokenCodec;
 use rusqlite::{params, OptionalExtension, Row};
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;

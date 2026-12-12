@@ -1,4 +1,3 @@
-use super::store::LedgerStore;
 use crate::appearance::tests::TestDir;
 use crate::db::active_pointer::read_active_pointer;
 use crate::db::migrations::{migration_checksum, MIGRATIONS};
@@ -206,7 +205,7 @@ fn category_protection_and_transaction_snapshot_lifecycle() {
 fn append_only_triggers_and_recovery_survive_reopen() {
     let dir = TestDir::new();
     let layout = StorageLayout::at(dir.0.clone());
-    let store = LedgerStore::open(&layout).unwrap();
+    let store = crate::startup::open_ledger(&layout).unwrap();
     drop(store);
     let pointer = read_active_pointer(&layout).unwrap().unwrap();
     let db = open_sqlite(&pointer.database_path(&layout), false).unwrap();
@@ -490,4 +489,16 @@ fn cursor_is_bound_to_its_normalized_filter_and_invalid_tokens_are_rejected() {
         );
         assert_eq!(malformed["error"]["code"], "PAYLOAD_INVALID");
     }
+    drop(state);
+    let reopened = AppState::from_layout(Some(StorageLayout::at(dir.0.clone())));
+    let expired = call(
+        &reopened,
+        "transaction.list",
+        epoch,
+        json!({"filter":{"categoryIds":["cat_food"],"dateEnd":"9999-01-01"},"page":{"cursor":cursor}}),
+        None,
+    );
+    assert_eq!(expired["dataEpoch"], *epoch);
+    assert_eq!(expired["error"]["code"], "PAYLOAD_INVALID");
+    assert_eq!(expired["error"]["fieldErrors"][0]["code"], "CURSOR_INVALID");
 }

@@ -60,9 +60,20 @@ export function App(): JSX.Element {
     const cancel=()=>{const requestId=closeRequest.current;closeRequest.current=null;if(requestId)void api.windowLifecycle.resolveClose({requestId,decision:'cancel'});};
     const stop=api.windowLifecycle.onCloseRequested(r=>{
       if(closeRequest.current)return;closeRequest.current=r.requestId;void api.windowLifecycle.ready({ready:true});
-      const allow=()=>{const requestId=closeRequest.current;closeRequest.current=null;if(requestId)void api.windowLifecycle.resolveClose({requestId,decision:'allow'});};
-      const page=()=>{if(leaveGuard.current)leaveGuard.current(allow);else allow();};
-      if(imageGuard.current)imageGuard.current(page);else page();
+      const resolve = (decision: 'allow' | 'cancel') => {
+        if (closeRequest.current !== r.requestId) return;
+        closeRequest.current = null;
+        void api.windowLifecycle.resolveClose({ requestId: r.requestId, decision });
+      };
+      const allow = () => resolve('allow');
+      const blocked = () => resolve('cancel');
+      const page = () => {
+        if (closeRequest.current !== r.requestId) return;
+        if (leaveGuard.current) leaveGuard.current(allow, blocked);
+        else allow();
+      };
+      if (imageGuard.current) imageGuard.current(page, blocked);
+      else page();
     });
     const stopCancel=api.windowLifecycle.onCloseCancelled(r=>{if(closeRequest.current&&(!r.requestId||r.requestId===closeRequest.current)){closeRequest.current=null;window.dispatchEvent(new Event('bookkeep:close-cancelled'));}});
     void api.windowLifecycle.ready({ready:true});window.addEventListener('bookkeep:leave-cancel',cancel);
@@ -230,7 +241,7 @@ export function App(): JSX.Element {
         <div className="page ai-page" hidden={primaryId !== 'ai'}>
           <DeepSeekBillingNotice active={primaryId==='ai'} target={{provider:recognitionProvider,endpoint:ai?.billingTarget?.endpoint??null,model:ai?.billingTarget?.model??null}}/>
           <SlidingSegments className="ai-switcher" value={aiPage} items={AI_SEGMENTS} label="AI记账子页" onChange={navigate} />
-          <section id="ai-import" className={subMotion ? 'ai-sub-fade' : undefined} hidden={navId !== 'import'} aria-label="图片导入">{importVisited ? <ImportPage onNavigate={navigate} onError={setLastError} registerGuard={registerImageGuard} provider={recognitionProvider} onProviderChange={setRecognitionProvider} /> : null}</section>
+          <section id="ai-import" className={subMotion ? 'ai-sub-fade' : undefined} hidden={navId !== 'import'} aria-label="图片导入">{importVisited ? <ImportPage active={navId === 'import' && targetNav === 'import'} onNavigate={navigate} onError={setLastError} registerGuard={registerImageGuard} provider={recognitionProvider} onProviderChange={setRecognitionProvider} /> : null}</section>
           <section id="ai-queue" className={subMotion ? 'ai-sub-fade' : undefined} hidden={navId !== 'queue'} aria-label="任务队列">{navId === 'queue' ? <QueuePage onNavigate={navigate} /> : null}</section>
           <section id="ai-review" className={subMotion ? 'ai-sub-fade' : undefined} hidden={navId !== 'review'} aria-label="候选审核">{navId === 'review' ? <ReviewPage onNavigate={navigate} registerGuard={registerGuard} /> : null}</section>
         </div>

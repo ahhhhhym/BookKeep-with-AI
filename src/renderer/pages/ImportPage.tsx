@@ -1,4 +1,4 @@
-import {useEffect,useRef,useState,type JSX} from 'react';
+import {useEffect,useLayoutEffect,useRef,useState,type JSX} from 'react';
 import {Notice,PageHeader,Panel,Spinner} from '../components/ui';
 import {Modal} from '../components/Modal';
 import {ImagePreview} from '../components/ImagePreview';
@@ -9,7 +9,7 @@ import {newImageSession,editImage,beginImageSave,finishImageSave,failImageSave,d
 import type {NavId} from '../../shared/nav';
 import type {LeaveGuard} from '../components/ExpenseEditor';
 import {IMPORT_PROMPT,NOTICE_VERSION,type Asset,type StartInput} from '../../shared/imports';
-export function ImportPage({onError,registerGuard,provider,onProviderChange,onNavigate}:{onError:(message:string|null)=>void;registerGuard:(g:LeaveGuard)=>void;provider:'deepseek'|'mock';onProviderChange:(v:'deepseek'|'mock')=>void;onNavigate:(id:NavId)=>void}):JSX.Element{
+export function ImportPage({active,onError,registerGuard,provider,onProviderChange,onNavigate}:{active:boolean;onError:(message:string|null)=>void;registerGuard:(g:LeaveGuard)=>void;provider:'deepseek'|'mock';onProviderChange:(v:'deepseek'|'mock')=>void;onNavigate:(id:NavId)=>void}):JSX.Element{
  const [sessions,setSessions]=useState<ImageEditSession[]>([]),[selected,setSelected]=useState<string|null>(null);
  const [busy,setBusy]=useState(false),[message,setMessage]=useState(''),[error,setError]=useState('');
  const [snapshot,setSnapshot]=useState<{assets:Asset[];input:StartInput}|null>(null),[consent,setConsent]=useState(false),[readable,setReadable]=useState<Record<string,boolean>>({});
@@ -24,13 +24,29 @@ export function ImportPage({onError,registerGuard,provider,onProviderChange,onNa
  const invalidate=()=>{setSnapshot(null);setConsent(false);setReadable({});uploadMutation.current=null;};
  const fail=(e:unknown)=>{const text=describeError(e);setError(text);onError(text);};
  const dirty=()=>current.current.sessions.some(s=>s.dirty||s.saving||s.failed);
- const guard=(next:()=>void)=>{if(pending.current||saving.current||current.current.busy)return;if(dirty()){pending.current=next;setLeaving(true);}else next();};
+ const guard: NonNullable<LeaveGuard> = (next, onBlocked) => {
+  if (pending.current || saving.current || current.current.busy) {
+   onBlocked?.();
+   return;
+  }
+  if (dirty()) { pending.current=next; setLeaving(true); }
+  else next();
+ };
  useEffect(()=>{registerGuard(guard);return()=>registerGuard(null);},[registerGuard]);
- useEffect(()=>getBridge()?.image.onNativeDrop?.(event=>{
-  setDragging(event.kind==='enter');
-  const files=event.files;
-  if(event.kind==='drop'&&files)guard(()=>void choose(files));
- }),[]);
+ useLayoutEffect(() => {
+  if (!active) {
+   setDragging(false);
+   return;
+  }
+  let listening = true;
+  const unsubscribe = getBridge()?.image.onNativeDrop?.(event => {
+   if (!listening) return;
+   setDragging(event.kind === 'enter');
+   const files = event.files;
+   if (event.kind === 'drop' && files) guard(() => { if (listening) void choose(files); });
+  });
+  return () => { listening = false; unsubscribe?.(); };
+ }, [active]);
  useEffect(()=>{const f=(e:BeforeUnloadEvent)=>{if(dirty()||saving.current){e.preventDefault();e.returnValue='';}};window.addEventListener('beforeunload',f);return()=>window.removeEventListener('beforeunload',f);},[]);
  useEffect(()=>{const cancel=()=>{pending.current=null;setLeaving(false);};window.addEventListener('bookkeep:close-cancelled',cancel);return()=>window.removeEventListener('bookkeep:close-cancelled',cancel);},[]);
  const replace=(id:string,s:ImageEditSession)=>{setSessions(old=>old.map(v=>v.asset.id===id?s:v));};
@@ -58,7 +74,7 @@ export function ImportPage({onError,registerGuard,provider,onProviderChange,onNa
  }catch(e){fail(e);setConsent(false);}finally{setBusy(false);}};
  const cancelLeave=()=>{pending.current=null;setLeaving(false);window.dispatchEvent(new Event('bookkeep:leave-cancel'));};
  const continueLeave=()=>{const next=pending.current;pending.current=null;setLeaving(false);next?.();};
- return <div className="page" data-dragging={dragging || undefined} onDragOver={e=>{e.preventDefault();setDragging(true);}} onDragLeave={e=>{if(!e.currentTarget.contains(e.relatedTarget as Node|null))setDragging(false);}} onDrop={e=>{e.preventDefault();setDragging(false);const files=[...e.dataTransfer.files];guard(()=>void choose(files));}}>
+ return <div className="page" data-dragging={dragging || undefined} onDragOver={e=>{e.preventDefault();if(active)setDragging(true);}} onDragLeave={e=>{if(!e.currentTarget.contains(e.relatedTarget as Node|null))setDragging(false);}} onDrop={e=>{e.preventDefault();if(!active)return;setDragging(false);const files=[...e.dataTransfer.files];guard(()=>void choose(files));}}>
   <PageHeader title="图片导入" subtitle="JPEG / PNG / WebP · 单张10MiB · 每批20张" actions={<button className="button button-primary" disabled={busy} onClick={()=>guard(()=>void choose())}>选择图片</button>}/>
   <Notice title="先在本地整理，再决定上传">裁剪、遮盖与保存仅在本机进行，不会发起识别。识别可能计费，候选必须逐笔审核；不会自动加入训练或评测数据集。</Notice>
   {busy?<p role="status" className="status-inline"><Spinner />正在处理本次操作…</p>:null}{message?<div className="notice notice-toast"><span role="status">{message}</span>{jobsCreated?<button type="button" className="button button-small button-primary" onClick={()=>onNavigate('queue')}>查看任务队列</button>:null}</div>:null}{error?<p role="alert">{error} 输入仍保留；请重试保存或继续编辑。</p>:null}

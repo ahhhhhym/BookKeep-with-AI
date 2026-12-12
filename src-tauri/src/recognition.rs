@@ -15,10 +15,9 @@ use crate::provider_transport::{
     TransportMetadata,
 };
 use crate::secrets::SecretStore;
-use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+use crate::tokens::TokenCodec;
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex};
@@ -38,93 +37,7 @@ pub(crate) fn parse_json(raw: &str) -> Result<Value, AppError> {
     serde_json::from_str(raw).map_err(|_| AppError::new("INTEGRITY_ERROR"))
 }
 
-pub(crate) struct TokenCodec([u8; 32]);
-
-impl Default for TokenCodec {
-    fn default() -> Self {
-        Self(random_seed())
-    }
-}
-
-pub(crate) fn random_seed() -> [u8; 32] {
-        let mut bytes = [0; 32];
-        #[cfg(windows)]
-        {
-            use windows_sys::Win32::Security::Cryptography::{
-                BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG,
-            };
-            // Pass a writable 32-byte buffer to the OS RNG using its default provider.
-            let status = unsafe {
-                BCryptGenRandom(
-                    std::ptr::null_mut(),
-                    bytes.as_mut_ptr(),
-                    32,
-                    BCRYPT_USE_SYSTEM_PREFERRED_RNG,
-                )
-            };
-            if status >= 0 {
-                return bytes;
-            }
-        }
-        bytes[..16].copy_from_slice(Uuid::new_v4().as_bytes());
-        bytes[16..].copy_from_slice(Uuid::new_v4().as_bytes());
-        bytes
-}
-
 impl TokenCodec {
-    fn signature(&self, body: &str) -> String {
-        let mut ipad = [0x36; 64];
-        let mut opad = [0x5c; 64];
-        for (i, byte) in self.0.iter().enumerate() {
-            ipad[i] ^= byte;
-            opad[i] ^= byte;
-        }
-        let inner = Sha256::new()
-            .chain_update(ipad)
-            .chain_update(body)
-            .finalize();
-        URL_SAFE_NO_PAD.encode(
-            Sha256::new()
-                .chain_update(opad)
-                .chain_update(inner)
-                .finalize(),
-        )
-    }
-
-    pub(crate) fn sign(&self, payload: &Value) -> String {
-        let body = URL_SAFE_NO_PAD.encode(payload.to_string());
-        format!("{body}.{}", self.signature(&body))
-    }
-
-    pub(crate) fn verify(&self, token: &str, max: usize, now: i64) -> Result<Value, AppError> {
-        let invalid = || AppError::new("PAYLOAD_INVALID");
-        let (body, signature) = token
-            .split_once('.')
-            .filter(|(b, s)| token.len() <= max && !b.is_empty() && s.len() == 43)
-            .ok_or_else(invalid)?;
-        let expected = self.signature(body);
-        let difference = expected
-            .bytes()
-            .zip(signature.bytes())
-            .fold(0, |d, (a, b)| d | (a ^ b));
-        if difference != 0 {
-            return Err(invalid());
-        }
-        let data: Value =
-            serde_json::from_slice(&URL_SAFE_NO_PAD.decode(body).map_err(|_| invalid())?)
-                .map_err(|_| invalid())?;
-        if data["v"] != 1 {
-            return Err(invalid());
-        }
-        if data["x"]
-            .as_f64()
-            .is_none_or(|expiry| (now as f64) > expiry)
-        {
-            return Err(AppError::new("TOKEN_EXPIRED"));
-        }
-        Ok(data)
-    }
-
     pub(crate) fn offset(
         &self,
         ctx: &Scope<'_>,
@@ -422,7 +335,23 @@ fn image_with_consent(
 struct Schedule {
     workers: usize,
     stopped: bool,
+    recovery: Option<Result<String, AppError>>,
     active: HashMap<String, (i64, Arc<Cancellation>)>,
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static FAIL_NEXT_RECOVERY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+impl Schedule {
+    fn require_recovered(&self, epoch: &str) -> Result<(), AppError> {
+        match &self.recovery {
+            Some(Ok(current)) if current == epoch => Ok(()),
+            Some(Err(error)) => Err(error.clone()),
+            _ => Err(AppError::new("STALE_EPOCH")),
+        }
+    }
 }
 
 pub(crate) struct RecognitionService {
@@ -450,14 +379,32 @@ impl RecognitionService {
         }
     }
 
-    pub(crate) fn recover(ledger: &mut LedgerStore) -> Result<(), AppError> {
-        if ledger.assert_writable().is_err() {
-            return Ok(());
+    // The caller owns the ledger exclusively, just as in run_worker (ledger before schedule).
+    pub(crate) fn bind_ledger(&self, ledger: &mut LedgerStore) {
+        let Ok(mut schedule) = self.schedule.lock() else {
+            eprintln!("[bookkeep] recognition scheduler unavailable");
+            return;
+        };
+        for (_, signal) in schedule.active.values() {
+            signal.cancel();
         }
+        let recovery = Self::recover(ledger).map(|()| ledger.epoch().to_owned());
+        if let Err(error) = &recovery {
+            eprintln!("[bookkeep] recognition queue paused {}", error.code());
+        }
+        schedule.recovery = Some(recovery);
+        self.ready.notify_all();
+    }
+
+    fn recover(ledger: &mut LedgerStore) -> Result<(), AppError> {
         transaction(ledger, true, |c| {
             let now = now_iso();
             let processing = c.db.execute("UPDATE import_job SET status='failed',error_code='INTERRUPTED',finished_at=?,request_id=NULL,generation=generation+1,version=version+1,next_attempt_at=NULL,needs_consent=1,updated_at=? WHERE ledger_id=? AND status='processing'",params![now,now,c.ledger])?;
             let queued = c.db.execute("UPDATE import_job SET needs_consent=1,version=version+1,updated_at=? WHERE ledger_id=? AND status='queued'",params![now,c.ledger])?;
+            #[cfg(test)]
+            if FAIL_NEXT_RECOVERY.replace(false) {
+                return Err(AppError::new("STORAGE_FULL"));
+            }
             if processing + queued > 0 {
                 c.bump(c.revision()?, &now)?;
                 c.audit(
@@ -522,6 +469,8 @@ impl RecognitionService {
         input: &Value,
         mutation: &str,
     ) -> Result<Value, AppError> {
+        self.schedule.lock().map_err(|_| AppError::unexpected())?
+            .require_recovered(ledger.epoch())?;
         let digest = hash_import_payload(op, input);
         let (result, cancel) = transaction(ledger, true, |c| {
             if let Some(result) = c.receipt(op, mutation, &digest)? {
@@ -676,7 +625,7 @@ impl RecognitionService {
         let Ok(mut schedule) = self.schedule.lock() else {
             return;
         };
-        if schedule.stopped {
+        if schedule.stopped || !matches!(schedule.recovery, Some(Ok(_))) {
             return;
         }
         while schedule.workers < 2 {
@@ -696,15 +645,6 @@ impl RecognitionService {
     pub(crate) fn stop(&self) {
         if let Ok(mut s) = self.schedule.lock() {
             s.stopped = true;
-            for (_, signal) in s.active.values() {
-                signal.cancel();
-            }
-            self.ready.notify_all();
-        }
-    }
-
-    pub(crate) fn cancel_generation(&self) {
-        if let Ok(s) = self.schedule.lock() {
             for (_, signal) in s.active.values() {
                 signal.cancel();
             }
@@ -752,6 +692,7 @@ impl RecognitionService {
         secrets: &Mutex<SecretStore>,
         schedule: &mut Schedule,
     ) -> Result<Claim, AppError> {
+        schedule.require_recovered(ledger.epoch())?;
         let now = now_millis();
         let now_iso = iso_utc(now);
         transaction(ledger,true,|c| {
@@ -1408,6 +1349,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn recovery_failure_blocks_existing_workers_and_new_wakeups() {
+        let dir = crate::appearance::tests::TestDir::new();
+        let layout = crate::paths::StorageLayout::at(dir.0.clone());
+        let ledger = Arc::new(Mutex::new(Some(crate::startup::open_ledger(&layout).unwrap())));
+        let secrets = Arc::new(Mutex::new(SecretStore::new(
+            None, Box::new(crate::secrets::DpapiEncryption),
+        )));
+        let service = Arc::new(RecognitionService::default());
+        let mut guard = ledger.lock().unwrap();
+        let store = guard.as_mut().unwrap();
+        service.bind_ledger(store);
+        let signal = Arc::new(Cancellation::default());
+        service.schedule.lock().unwrap().active.insert(uuid(), (1, signal.clone()));
+        FAIL_NEXT_RECOVERY.set(true);
+        service.bind_ledger(store);
+        assert!(signal.check().is_err());
+        service.wake(&ledger, &secrets);
+        let mut schedule = service.schedule.lock().unwrap();
+        assert_eq!(schedule.workers, 0);
+        let error = service.claim(store, &secrets, &mut schedule).err().unwrap();
+        assert_eq!(error.code(), "STORAGE_FULL");
+    }
+
+    #[test]
     fn mock_scenarios_are_deterministic_and_normalized() {
         let lunch = mock_diagnostic(&json!("two-expenses")).unwrap();
         assert_eq!(lunch["candidates"].as_array().unwrap().len(), 2);
@@ -1458,27 +1423,5 @@ mod tests {
         ] {
             assert!(!contains_amount(s, 1800), "{s}");
         }
-    }
-
-    #[test]
-    fn hmac_matches_independent_fixture_and_rejects_tampering() {
-        let codec = TokenCodec([0x0b; 32]);
-        assert_eq!(
-            codec.signature("Hi There"),
-            "GYpgfrRL-8aZA6Dxzyu9xboKo_PZrjwcejsWlqC2jPc"
-        );
-        let token = codec.sign(&json!({"v":1,"x":100}));
-        assert!(codec.verify(&token, 2048, 100).is_ok());
-        assert_eq!(
-            codec.verify(&token, 2048, 101).unwrap_err().code(),
-            "TOKEN_EXPIRED"
-        );
-        assert_eq!(
-            codec
-                .verify(&format!("z{token}"), 2048, 100)
-                .unwrap_err()
-                .code(),
-            "PAYLOAD_INVALID"
-        );
     }
 }

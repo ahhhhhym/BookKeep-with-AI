@@ -44,28 +44,111 @@ export function ReviewPage({registerGuard,onNavigate}:{registerGuard?:(g:LeaveGu
     return ()=>{send('blur');document.removeEventListener('pointerdown',interact);document.removeEventListener('keydown',interact);document.removeEventListener('input',interact);window.removeEventListener('blur',blur);window.removeEventListener('focus',focus);document.removeEventListener('visibilitychange',focus);};
   },[]);
   const [draftGeneration,setDraftGeneration]=useState(0);
-  const dirty=useRef(new Set<string>()),inFlight=useRef(false),approvalInFlight=useRef(false),intent=useRef<{payload:string;id:string}|null>(null);
-  const load=useCallback(async(cursor:string|null=null)=>{
-    if(inFlight.current)return;inFlight.current=true;setLoading(true);
-    try{const [next,cats]=await Promise.all([call(a=>a.candidate.list({jobId:null,page:{limit:100,cursor},reviewStates:filter==='all'?[]:[filter]})),call(a=>a.category.list())]);
-      setData(old=>cursor&&old?{...next,items:[...old.items,...next.items]}:next);setCategories(cats.categories);setSelected({});setError(null);
-    }catch(e){setError(describeError(e));}finally{inFlight.current=false;setLoading(false);}
-  },[filter]);
-  useEffect(()=>{void load();},[load]);
-  useEffect(()=>{registerGuard?.(next=>{if(busy)return;if(dirty.current.size)setLeave(()=>next);else next();});return()=>registerGuard?.(null);},[registerGuard,busy]);
+  const dirty=useRef(new Set<string>()),approvalInFlight=useRef(false),intent=useRef<{payload:string;id:string}|null>(null);
+  const readSequence = useRef(0);
+  const load = useCallback(async (previous?: ReviewList, visibleCount = 100) => {
+    const sequence = ++readSequence.current;
+    setLoading(true);
+    if (!previous) setSelected({});
+    const read = (cursor: string | null) => call(a => a.candidate.list({
+      jobId: null, page: {limit: 100, cursor}, reviewStates: filter === 'all' ? [] : [filter],
+    }));
+    const append = (base: ReviewList, page: ReviewList): ReviewList => {
+      const ids = new Set(base.items.map(item => item.id));
+      if (!Number.isSafeInteger(base.snapshotRevision) || base.snapshotRevision !== page.snapshotRevision ||
+          base.totalCount !== page.totalCount || !page.items.length || page.items.some(item => ids.has(item.id)) ||
+          (page.nextCursor !== null && page.nextCursor === base.nextCursor)) {
+        throw new BridgeError('SNAPSHOT_STALE', null);
+      }
+      return {...page, items: [...base.items, ...page.items]};
+    };
+    try {
+      const [page, cats] = await Promise.all([read(previous?.nextCursor ?? null), call(a => a.category.list())]);
+      if (sequence !== readSequence.current) return;
+      let next = previous ? append(previous, page) : page;
+      // 写入后从首页沿新游标重新读取，完整取得可见范围后再发布。
+      while (next.nextCursor && next.items.length < visibleCount) {
+        next = append(next, await read(next.nextCursor));
+        if (sequence !== readSequence.current) return;
+      }
+      setData(next);
+      setCategories(cats.categories);
+      setError(null);
+    } catch (failure) {
+      if (sequence !== readSequence.current) return;
+      setSelected({});
+      setData(old => old && {...old, nextCursor: null});
+      setError(describeError(failure));
+    } finally {
+      if (sequence === readSequence.current) setLoading(false);
+    }
+  }, [filter]);
+  useEffect(() => {
+    void load();
+    return () => { ++readSequence.current; };
+  }, [load]);
+  useEffect(() => {
+    registerGuard?.((next, onBlocked) => {
+      if (approvalInFlight.current || leave) {
+        onBlocked?.();
+        return;
+      }
+      if (dirty.current.size) setLeave(() => next);
+      else next();
+    });
+    return () => registerGuard?.(null);
+  }, [registerGuard, leave]);
   const changeDirty=useCallback((id:string,value:boolean)=>{if(value)dirty.current.add(id);else dirty.current.delete(id);},[]);
-  const select=useCallback((id:string,item:ApprovalItem|null)=>setSelected(old=>{const next={...old};if(item)next[id]=item;else delete next[id];return next;}),[]);
-  const changed=useCallback((v:ReviewCandidate)=>{setData(old=>{if(!old)return old;const before=old.items.find(i=>i.id===v.id),counts={...old.counts};if(before&&before.reviewState!==v.reviewState){counts[before.reviewState]--;counts[v.reviewState]++;}return {...old,counts,items:old.items.map(i=>i.id===v.id?v:i)};});select(v.id,null);dirty.current.delete(v.id);},[select]);
+  const select = useCallback((id: string, item: ApprovalItem | null) => setSelected(old => {
+    if (item && !old[id] && Object.keys(old).length >= 100) return old;
+    const next = {...old};
+    if (item) next[id] = item;
+    else delete next[id];
+    return next;
+  }), []);
+  const changed = useCallback((v: ReviewCandidate) => {
+    dirty.current.delete(v.id);
+    setSelected({});
+    setData(old => {
+      if (!old) return old;
+      const before = old.items.find(i => i.id === v.id);
+      if (!before) return old;
+      const counts = {...old.counts};
+      if (before.reviewState !== v.reviewState) {
+        counts[before.reviewState]--;
+        counts[v.reviewState]++;
+      }
+      const items = old.items.map(i => i.id === v.id ? v : i)
+        .filter(i => filter === 'all' || i.reviewState === filter);
+      return {...old, counts, items, totalCount: filter === 'all' ? old.totalCount : counts[filter], nextCursor: null};
+    });
+    // 其他卡片的输入保存在本地，等最后一笔保存后再重建分页，避免卸载草稿。
+    if (!dirty.current.size) void load(undefined, data?.items.length);
+  }, [data, filter, load]);
   const refresh=()=>{const go=()=>{dirty.current.clear();void load();};if(dirty.current.size)setLeave(()=>go);else go();};
+  const [blockedDraft, setBlockedDraft] = useState<string | null>(null);
+  // 批准后会重新加载第一页。先处理所有已加载页的补填，不能只检查待批准的卡片。
+  const hasUnsavedDraft = () => {
+    const first = dirty.current.values().next();
+    if (first.done) return false;
+    setBlockedDraft(first.value);
+    return true;
+  };
+  const returnToDraft = () => {
+    const id = blockedDraft;
+    setBlockedDraft(null);
+    requestAnimationFrame(() => document.getElementById(`candidate-${id}`)?.scrollIntoView({block:'start'}));
+  };
   const approve=async(input:ApprovalInput)=>{
-    if(approvalInFlight.current)return;approvalInFlight.current=true;setBusy(true);setError(null);
+    if (approvalInFlight.current || loading || hasUnsavedDraft()) return;
+    approvalInFlight.current=true;setBusy(true);setError(null);
     try {
       const finishing=input.mode==='single'?data?.items.filter(c=>c.id===input.id)??[]:input.mode==='commit'?preview?.eligible??[]:[];
       await Promise.all([...new Set(finishing.map(c=>c.jobId))].map(jobId=>call(a=>a.maintenance.activity({jobId,event:'interaction'})).catch(()=>undefined)));
       const payload=JSON.stringify(input);if(intent.current?.payload!==payload)intent.current={payload,id:crypto.randomUUID()};
       const result=await call(a=>a.candidate.approve(input,{mutationId:intent.current!.id}));
       if('eligible' in result)setPreview(result);
-      else {setMessage(result.alreadyApproved?'这笔候选已入账，未新增记录。':`已入账${result.count}笔，合计${formatAmountFen(Number(result.totalFen))}。`);setPreview(null);setSingle(null);intent.current=null;await load();window.dispatchEvent(new Event('bookkeep:committed'));}
+      else {setMessage(result.alreadyApproved?'这笔候选已入账，未新增记录。':`已入账${result.count}笔，合计${formatAmountFen(Number(result.totalFen))}。`);setPreview(null);setSingle(null);intent.current=null;await load(undefined, data?.items.length);window.dispatchEvent(new Event('bookkeep:committed'));}
      }catch(e){setError(describeError(e));setPreview(null);setSingle(null);setSelected({});
       const id=input.mode==='single'?input.id:e instanceof BridgeError?(e.payload?.details.affectedIds as string[]|undefined)?.[0]:undefined;
       const field=e instanceof BridgeError?e.fieldErrors[0]?.path.split('.').at(-1):undefined;
@@ -75,13 +158,14 @@ export function ReviewPage({registerGuard,onNavigate}:{registerGuard?:(g:LeaveGu
   };
   const cancelReview=(jobs:string[])=>{for(const jobId of new Set(jobs))void call(a=>a.maintenance.activity({jobId,event:'cancel'})).catch(()=>undefined);};
   const openSingle=(item:ApprovalItem)=>{
-    if(approvalInFlight.current||busy||loading||single||preview||leave||document.querySelector('dialog[open]'))return;
+    if(approvalInFlight.current||busy||loading||single||preview||leave||document.querySelector('dialog[open]')||hasUnsavedDraft())return;
     const candidate=data?.items.find(c=>c.id===item.id);
     if(!candidate||candidate.version!==item.expectedVersion||candidate.reviewDigest!==item.confirmation.reviewDigest)return;
     setSingle({item,candidate,categoryName:categories.find(cat=>cat.id===candidate.current.categoryId)?.name??'分类已不可用，请返回重新核对'});
   };
   const totalCandidates = Object.values(data?.counts ?? {}).reduce((s, n) => s + n, 0);
   const pendingCount = data?.counts.pending_review ?? 0;
+  const selectedCount = Object.keys(selected).length;
   const reviewSegments = (['all', 'pending_review', 'approved', 'rejected', 'deleted'] as const).map(state => ({
     value: state,
     label: `${state === 'all' ? '全部' : statusNames[state]}（${state === 'all' ? totalCandidates : data?.counts[state] ?? 0}）`,
@@ -91,12 +175,16 @@ export function ReviewPage({registerGuard,onNavigate}:{registerGuard?:(g:LeaveGu
     if(e.ctrlKey&&e.key==='Enter'&&document.querySelector('dialog[open]')){e.preventDefault();e.stopPropagation();}
   }}><PageHeader title="候选审核" subtitle="对照图片核实后才会记入正式账本" actions={<button className="button" disabled={busy||loading} onClick={refresh}>刷新</button>}/>
     <Notice title="每笔均需人工确认">未确认或已拒绝的记录不会影响正式账本与统计。</Notice>
-    <SlidingSegments className="review-status" value={filter} items={reviewSegments} label="候选状态筛选" disabled={busy||loading} onChange={state=>{if(busy||loading||state===filter)return;const go=()=>{dirty.current.clear();setFilter(state);};if(dirty.current.size)setLeave(()=>go);else go();}} />
+    {blockedDraft && <Modal title="请先处理未保存的补填" onClose={returnToDraft}>
+      <p>还有 {dirty.current.size} 笔补填未保存。请先保存后再批准。如需放弃修改，可点击“刷新”并确认放弃。</p>
+      <button className="button button-primary" onClick={returnToDraft}>返回补填</button>
+    </Modal>}
+    <SlidingSegments className="review-status" value={filter} items={reviewSegments} label="候选状态筛选" disabled={busy||loading} onChange={state=>{if(busy||loading||state===filter)return;const go=()=>{dirty.current.clear();setData(null);setSelected({});setFilter(state);};if(dirty.current.size)setLeave(()=>go);else go();}} />
     {data && data.items.length > 1?<details className="review-source-nav subtle-disclosure"><summary>按来源图片快速定位（共 {data.items.length} 笔）</summary>{[...new Set(data.items.map(c=>c.jobId))].map(job=><p key={job}>来源任务 {job.slice(0,8)}：{data.items.filter(c=>c.jobId===job).map(c=><button className="button button-small" key={c.id} onClick={()=>document.getElementById(`candidate-${c.id}`)?.scrollIntoView({block:'start'})}>{c.current.name??'未知商品'} · {statusNames[c.reviewState]}</button>)}</p>)}</details>:null}
     {error?<p role="alert" className="error-line">{error} 请刷新并核对；不会自动重试批准。</p>:null}{message?<p role="status" className="notice">{message}</p>:null}
-    {pendingCount > 0 || Object.keys(selected).length > 0 ? <div className="review-toolbar"><span>已选择 {Object.keys(selected).length} 笔（最多 100 笔）</span><button className="button button-primary" disabled={busy||!Object.keys(selected).length} onClick={()=>void approve({mode:'preview',items:Object.values(selected)})}>预览批量批准</button></div> : null}
-    <Panel title={`候选记录（${data?.totalCount??0}）`}>{loading&&!data?<p role="status">正在读取候选和证据…</p>:!data?.items.length?<EmptyState title={filter === 'all' ? '暂无候选记录' : `暂无${statusNames[filter]}记录`} action={filter === 'all' && onNavigate ? <button type="button" className="button button-primary" onClick={() => onNavigate('import')}>去导入图片</button> : undefined}>图片识别完成后，待核对的消费记录会出现在这里。</EmptyState>:data.items.map(c=><ReviewCard key={`${c.id}:${c.version}:${c.reviewDigest}:${draftGeneration}`} candidate={c} categories={categories} onBeforeLifecycle={next=>{if(dirty.current.size)setLeave(()=>next);else next();}} onLifecycle={async()=>{setSelected({});setSingle(null);setPreview(null);intent.current=null;await load();requestAnimationFrame(()=>document.querySelector<HTMLButtonElement>('.review-status button[aria-pressed="true"]')?.focus());}} onChange={changed} onDirty={changeDirty} onSelect={select} selected={!!selected[c.id]} onApprove={openSingle} disabled={busy||loading}/>)}
-      {data?.nextCursor?<button className="button" disabled={loading||busy||dirty.current.size>0} onClick={()=>void load(data.nextCursor)}>加载更多候选</button>:null}
+    {pendingCount > 0 || selectedCount > 0 ? <div className="review-toolbar"><span>已选择 {selectedCount} 笔（最多 100 笔）</span><button className="button button-primary" disabled={busy||loading||!selectedCount} onClick={()=>void approve({mode:'preview',items:Object.values(selected)})}>预览批量批准</button></div> : null}
+    <Panel title={`候选记录（${data?.totalCount??0}）`}>{loading&&!data?<p role="status">正在读取候选和证据…</p>:!data?.items.length?<EmptyState title={filter === 'all' ? '暂无候选记录' : `暂无${statusNames[filter]}记录`} action={filter === 'all' && onNavigate ? <button type="button" className="button button-primary" onClick={() => onNavigate('import')}>去导入图片</button> : undefined}>图片识别完成后，待核对的消费记录会出现在这里。</EmptyState>:data.items.map(c=><ReviewCard key={`${c.id}:${c.version}:${c.reviewDigest}:${draftGeneration}`} candidate={c} categories={categories} onBeforeLifecycle={next=>{if(dirty.current.size)setLeave(()=>next);else next();}} onLifecycle={async()=>{setSelected({});setSingle(null);setPreview(null);intent.current=null;await load(undefined, data.items.length);requestAnimationFrame(()=>document.querySelector<HTMLButtonElement>('.review-status button[aria-pressed="true"]')?.focus());}} onChange={changed} onDirty={changeDirty} onSelect={select} selected={!!selected[c.id]} selectionFull={selectedCount >= 100} onApprove={openSingle} disabled={busy||loading}/>)}
+      {data?.nextCursor?<button className="button" disabled={loading||busy||dirty.current.size>0} onClick={()=>void load(data)}>加载更多候选</button>:null}
     </Panel>
     <details className="subtle-disclosure"><summary>本地人审活动记录</summary>
       <div className="form-actions" style={{marginTop:10}}><button className="button button-small" onClick={()=>void call(a=>a.maintenance.reviewMetrics({jobId:null})).then(setEffort).catch(e=>setError(describeError(e)))}>读取人审记录</button></div>
@@ -109,7 +197,7 @@ export function ReviewPage({registerGuard,onNavigate}:{registerGuard?:(g:LeaveGu
   </div>;
 }
 
-function ReviewCard({candidate:c,categories,onChange,onDirty,onSelect,selected,onApprove,disabled,onLifecycle,onBeforeLifecycle}:{onBeforeLifecycle:(next:()=>void)=>void;onLifecycle:()=>Promise<void>;candidate:ReviewCandidate;categories:CategoryView[];onChange:(v:ReviewCandidate)=>void;onDirty:(id:string,v:boolean)=>void;onSelect:(id:string,item:ApprovalItem|null)=>void;selected:boolean;onApprove:(item:ApprovalItem)=>void;disabled:boolean}):JSX.Element {
+function ReviewCard({candidate:c,categories,onChange,onDirty,onSelect,selected,selectionFull,onApprove,disabled,onLifecycle,onBeforeLifecycle}:{selectionFull:boolean;onBeforeLifecycle:(next:()=>void)=>void;onLifecycle:()=>Promise<void>;candidate:ReviewCandidate;categories:CategoryView[];onChange:(v:ReviewCandidate)=>void;onDirty:(id:string,v:boolean)=>void;onSelect:(id:string,item:ApprovalItem|null)=>void;selected:boolean;onApprove:(item:ApprovalItem)=>void;disabled:boolean}):JSX.Element {
   const [fields,setFields]=useState<EditableFields>(()=>({amountFen:c.current.amountFen,occurredDate:c.current.occurredDate,occurredTime:c.current.occurredTime,timePrecision:c.current.timePrecision,name:c.current.name,merchant:c.current.merchant,categoryId:c.current.categoryId,transactionKind:c.current.transactionKind,amountBasis:c.current.amountBasis,groupKey:c.current.groupKey})),[amount,setAmount]=useState(c.current.amountFen===null?'':formatFenToYuan(c.current.amountFen));
   const [reason,setReason]=useState(''),[checks,setChecks]=useState(emptyChecks),[dirty,setDirty]=useState(false),[busy,setBusy]=useState(false),[ready,setReady]=useState(false),[error,setError]=useState<string|null>(null),[later,setLater]=useState(false);
   const [evidence,setEvidence]=useState<Evidence|null>(null);
@@ -191,7 +279,7 @@ function ReviewCard({candidate:c,categories,onChange,onDirty,onSelect,selected,o
       {pending?<><div className="form-actions"><button className="button" disabled={locked||!dirty||!reason.trim()} onClick={()=>void save()}>保存补填</button><button className="button" disabled={locked||dirty} onClick={()=>setLater(true)}>稍后处理</button><button className="button button-danger" disabled={locked||dirty||!reason.trim()} onClick={()=>void run({id:c.id,expectedVersion:c.version,reason},true)}>拒绝本笔</button></div>
         <fieldset disabled={locked||dirty||!ready||c.blocking}><legend>已对照图片逐项核实</legend>{Object.entries(fieldNames).map(([k,label])=><label className="check-row" key={k}><input type="checkbox" aria-label={`确认${label}`} checked={checks[k as keyof typeof checks]} onChange={e=>{setChecks(old=>({...old,[k]:e.target.checked}));onSelect(c.id,null);}}/>{label}</label>)}</fieldset>
         {!ready?<p>来源图片暂不可读，当前不能核对批准。</p>:null}{c.blocking?<p>待处理：{c.blockingReasons.map(humanReason).join('；')}</p>:null}
-        <div className="form-actions"><button className="button button-primary" disabled={locked||!pending||(!canApprove&&!errors.length)} onClick={()=>{if(!focusError()&&canApprove)onApprove(item());}}>批准本笔</button><label className="check-row"><input type="checkbox" aria-label="加入批量批准" disabled={locked||!all||c.blocking||c.highRisk} checked={selected} onChange={e=>onSelect(c.id,e.target.checked?item():null)}/>加入批量批准</label></div></>:<button className="button" disabled={locked||!reason.trim()} onClick={()=>void run({id:c.id,expectedVersion:c.version,action:'reopen',reason})}>恢复审核</button>}
+        <div className="form-actions"><button className="button button-primary" disabled={locked||!pending||(!canApprove&&!errors.length)} onClick={()=>{if(!focusError()&&canApprove)onApprove(item());}}>批准本笔</button><label className="check-row"><input type="checkbox" aria-label="加入批量批准" disabled={locked||!all||c.blocking||c.highRisk||(!selected&&selectionFull)} checked={selected} onChange={e=>onSelect(c.id,e.target.checked?item():null)}/>加入批量批准</label></div></>:<button className="button" disabled={locked||!reason.trim()} onClick={()=>void run({id:c.id,expectedVersion:c.version,action:'reopen',reason})}>恢复审核</button>}
     </div></div></div></>}</>}
     <details className="subtle-disclosure"><summary>技术摘要</summary><p className="tiny hash-text">候选 {c.id} · v{c.version} · 来源任务 {c.jobId} · SHA256 {c.preparedHash}</p></details>
   </article>;

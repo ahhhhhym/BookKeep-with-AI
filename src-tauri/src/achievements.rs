@@ -1014,7 +1014,7 @@ mod tests {
     fn opening_an_existing_ledger_initializes_history_after_corrupt_preferences() {
         let dir = TestDir::new();
         let layout = StorageLayout::at(dir.0.clone());
-        let mut before = LedgerStore::open_with_clock(&layout, || MARCH_2).unwrap();
+        let mut before = crate::startup::open_ledger_with_clock(&layout, || MARCH_2).unwrap();
         {
             let c = before.write_context().unwrap();
             c.db.execute("DELETE FROM achievement_initialization", [])
@@ -1030,7 +1030,7 @@ mod tests {
         drop(before);
         fs::create_dir_all(&layout.shell).unwrap();
         fs::write(layout.shell.join(PREFS_FILE), "{").unwrap();
-        let mut reopened = LedgerStore::open_with_clock(&layout, || MARCH_2).unwrap();
+        let mut reopened = crate::startup::open_ledger_with_clock(&layout, || MARCH_2).unwrap();
         // Read the result directly so the assertion depends on the open hook.
         let list = read_achievements(&mut reopened.read_context()).unwrap();
         assert_eq!(list["items"][0]["origin"], "history");

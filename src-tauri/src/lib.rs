@@ -17,6 +17,8 @@ mod recognition;
 mod review;
 pub mod router;
 mod secrets;
+mod startup;
+mod tokens;
 
 use appearance::ThemeSource;
 use router::{dispatch_ipc_with_foreground, AppState};

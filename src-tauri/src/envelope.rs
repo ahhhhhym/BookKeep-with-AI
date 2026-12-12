@@ -170,6 +170,22 @@ pub struct ChannelRule {
     pub optional_keys: &'static [&'static str],
 }
 
+pub(crate) const fn rule(allow_null_epoch: bool, required_keys: &'static [&'static str]) -> ChannelRule {
+    ChannelRule {
+        allow_null_epoch,
+        require_mutation_id: false,
+        required_keys,
+        optional_keys: &[],
+    }
+}
+
+pub(crate) fn mutation_rule(required_keys: &'static [&'static str]) -> ChannelRule {
+    ChannelRule {
+        require_mutation_id: true,
+        ..rule(false, required_keys)
+    }
+}
+
 #[derive(Debug)]
 pub struct ValidatedRequest<'a> {
     pub request_id: &'a str,

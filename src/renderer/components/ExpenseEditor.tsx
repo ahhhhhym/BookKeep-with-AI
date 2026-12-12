@@ -7,7 +7,7 @@ import { expenseDraft, MutationAttempt, validateExpense, type ExpenseDraft } fro
 import { Modal } from './Modal';
 import { Spinner } from './ui';
 
-export type LeaveGuard = ((leave: () => void) => void) | null;
+export type LeaveGuard = ((leave: () => void, onBlocked?: () => void) => void) | null;
 
 const LAST_CATEGORY_KEY = 'bookkeep.lastCategoryId';
 

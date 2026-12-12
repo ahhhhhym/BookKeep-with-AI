@@ -1,8 +1,9 @@
-/** Electron 与 Tauri 共用的请求信封和世代状态。 */
+/** Tauri IPC 请求、响应校验与客户端账本代次。 */
 
 import type { ApiResult, BookKeepApi } from './api';
 import { CONTRACT_VERSION } from './constants';
-import type { AppErrorPayload } from './errors';
+import type { Envelope } from './envelope';
+import { isErrorCode, sanitizeDetails, type AppErrorPayload } from './errors';
 import { IPC } from './ipc';
 import type { ProbeInput, ProbeReport } from './probe';
 import type { CategoryListInput, ProviderCapabilitiesInput, SaveSecretInput } from './ipc';
@@ -28,17 +29,27 @@ import type {
   TransactionUpdateInput,
   TransactionVersionedInput,
 } from './entities';
-import { isDenseArray, isPlainRecord, isUuidV4 } from './validation';
+import { isDenseArray, isPlainRecord, isSafeIntegerInRange, isUuidV4 } from './validation';
 import { newUuidV4 } from './uuid';
 
-interface RawEnvelope<T> {
-  readonly ok: boolean;
-  readonly requestId: string;
-  readonly contractVersion: string;
-  readonly dataEpoch: string | null;
-  readonly dataRevision: number;
-  readonly data?: T;
-  readonly error?: AppErrorPayload;
+function validError(value: unknown): value is AppErrorPayload {
+  if (!isPlainRecord(value) || !isErrorCode(value.code) || value.message !== value.code ||
+      typeof value.retryable !== 'boolean' ||
+      !(value.retryAfterMs === null || isSafeIntegerInRange(value.retryAfterMs, 0, Number.MAX_SAFE_INTEGER)) ||
+      !isPlainRecord(value.details) || !isDenseArray(value.fieldErrors)) return false;
+  return Object.keys(value).length === 6 &&
+    Object.keys(sanitizeDetails(value.details)).length === Object.keys(value.details).length &&
+    value.fieldErrors.every(issue => isPlainRecord(issue) && Object.keys(issue).length === 2 &&
+      typeof issue.path === 'string' && typeof issue.code === 'string');
+}
+
+function validEnvelope(value: unknown, requestId: string): value is Envelope<unknown> {
+  if (!isPlainRecord(value) || value.requestId !== requestId || value.contractVersion !== CONTRACT_VERSION ||
+      !(value.dataEpoch === null || isUuidV4(value.dataEpoch)) ||
+      !isSafeIntegerInRange(value.dataRevision, 0, Number.MAX_SAFE_INTEGER) ||
+      Object.keys(value).length !== 6) return false;
+  if (value.ok === true) return Object.hasOwn(value, 'data') && value.data !== undefined;
+  return value.ok === false && Object.hasOwn(value, 'error') && validError(value.error);
 }
 
 const FALLBACK_ERROR: AppErrorPayload = {
@@ -82,15 +93,14 @@ export interface BridgeTransport {
 
 export function createBookKeepApi(transport: BridgeTransport): BookKeepApi {
   let currentEpoch: string | null = null;
-  let epochBootstrap: Promise<void> | null = null;
+  let epochBootstrap: Promise<ApiResult<AiSettingsView>> | null = null;
 
-  /** 首次业务请求前确保已从主进程取得 dataEpoch，避免启动竞态导致 EPOCH_REQUIRED。 */
-  async function ensureEpoch(): Promise<void> {
-    if (currentEpoch !== null) return;
-    if (epochBootstrap === null) {
-      epochBootstrap = invoke(IPC.settingsReadAi, {}, { mutation: false }).then(() => undefined);
-    }
-    await epochBootstrap;
+  /** 仅共享进行中的冷启动读取。失败后由下一次操作重新发起，不自动重发业务写入。 */
+  function readAi(): Promise<ApiResult<AiSettingsView>> {
+    if (currentEpoch !== null) return invoke(IPC.settingsReadAi, {}, { mutation: false });
+    epochBootstrap ??= invoke<AiSettingsView>(IPC.settingsReadAi, {}, { mutation: false })
+      .finally(() => { epochBootstrap = null; });
+    return epochBootstrap;
   }
 
   async function invoke<T>(
@@ -102,21 +112,31 @@ export function createBookKeepApi(transport: BridgeTransport): BookKeepApi {
       return { ok: false, error: invalidMutationId() };
     }
     if (currentEpoch === null && !EPOCH_OPTIONAL_CHANNELS.has(channel)) {
-      await ensureEpoch();
+      const bootstrap = await readAi();
+      if (!bootstrap.ok) return bootstrap;
+      if (currentEpoch === null) return { ok: false, error: FALLBACK_ERROR };
     }
+    const requestId = newUuidV4();
+    const requestEpoch = options.dataEpoch ?? currentEpoch;
     const request: Record<string, unknown> = {
       contractVersion: CONTRACT_VERSION,
-      requestId: newUuidV4(),
-      dataEpoch: options.dataEpoch ?? currentEpoch,
+      requestId,
+      dataEpoch: requestEpoch,
       payload,
     };
     if (options.mutation) {
       request.mutationId = options.mutationId ?? newUuidV4();
     }
 
-    let envelope: RawEnvelope<T>;
+    let envelope: Envelope<unknown>;
     try {
-      envelope = (await transport.invoke(channel, request)) as RawEnvelope<T>;
+      const response = await transport.invoke(channel, request);
+      if (!validEnvelope(response, requestId) ||
+          (response.ok && response.dataEpoch === null &&
+            (currentEpoch !== null || !EPOCH_OPTIONAL_CHANNELS.has(channel)))) {
+        return { ok: false, error: FALLBACK_ERROR };
+      }
+      envelope = response;
     } catch {
       // 通道未注册或进程已退出：不回显内部细节。
       return { ok: false, error: FALLBACK_ERROR };
@@ -124,14 +144,16 @@ export function createBookKeepApi(transport: BridgeTransport): BookKeepApi {
 
     // Background observers must not steal epoch synchronization from an in-flight restore reconciliation.
     // They still receive the exact same stale-envelope fence; only an owning/foreground call advances it.
-    if (!options.observeOnly && envelope && typeof envelope.dataEpoch === 'string' && envelope.dataEpoch.length > 0 && (currentEpoch === null || currentEpoch === request.dataEpoch)) currentEpoch = envelope.dataEpoch;
+    if (!options.observeOnly && envelope.dataEpoch !== null && currentEpoch === requestEpoch &&
+        (envelope.ok || envelope.error.code === 'STALE_EPOCH')) currentEpoch = envelope.dataEpoch;
     // 缓存已进入新世代时，迟到旧信封也不能把旧成功数据交给页面。
-    if (typeof envelope?.dataEpoch === 'string' && envelope.dataEpoch !== currentEpoch) {
+    if (envelope.dataEpoch !== null && envelope.dataEpoch !== currentEpoch &&
+        (currentEpoch !== null || options.observeOnly)) {
       return { ok: false, error: { ...FALLBACK_ERROR, code: 'STALE_EPOCH', message: 'STALE_EPOCH' }, dataEpoch: currentEpoch };
     }
-    const metadata = { dataEpoch: envelope?.dataEpoch ?? null, dataRevision: envelope?.dataRevision };
-    if (envelope && envelope.ok === true) return { ok: true, data: envelope.data as T, ...metadata };
-    return { ok: false, error: envelope?.error ?? FALLBACK_ERROR, ...metadata };
+    const metadata = { dataEpoch: envelope.dataEpoch, dataRevision: envelope.dataRevision };
+    if (envelope.ok) return { ok: true, data: envelope.data as T, ...metadata };
+    return { ok: false, error: envelope.error, ...metadata };
   }
 
   function mutationOptions(options?: MutationOptions): { readonly mutation: true; readonly mutationId?: string; readonly dataEpoch?: string } {
@@ -210,7 +232,7 @@ export function createBookKeepApi(transport: BridgeTransport): BookKeepApi {
           if (disposed || !isPlainRecord(payload)) return;
           const { requestId, dataEpoch } = payload;
           if (!isUuidV4(requestId) || typeof dataEpoch !== 'string') return;
-          if (dataEpoch !== currentEpoch) await invoke(IPC.settingsReadAi, {}, { mutation: false });
+          if (dataEpoch !== currentEpoch) await readAi();
           if (!disposed && dataEpoch === currentEpoch) listener({ requestId, dataEpoch });
         });
         return () => {
@@ -238,7 +260,7 @@ export function createBookKeepApi(transport: BridgeTransport): BookKeepApi {
     contractVersion: CONTRACT_VERSION,
     skeletonStage: 'S05',
     settings: {
-      readAi: (): Promise<ApiResult<AiSettingsView>> => invoke(IPC.settingsReadAi, {}, { mutation: false }),
+      readAi,
       readStatus: (): Promise<ApiResult<SecretStatusView>> =>
         invoke(IPC.settingsReadStatus, {}, { mutation: false }),
       saveSecret: (input: SaveSecretInput): Promise<ApiResult<SecretSaveResult>> =>

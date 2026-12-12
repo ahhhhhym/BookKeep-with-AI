@@ -1233,7 +1233,7 @@ mod tests {
     }
 
     fn open(dir: &TestDir) -> LedgerStore {
-        LedgerStore::open(&StorageLayout::at(dir.0.clone())).unwrap()
+        crate::startup::open_ledger(&StorageLayout::at(dir.0.clone())).unwrap()
     }
 
     fn fixture(dir: &TestDir) -> PathBuf {
