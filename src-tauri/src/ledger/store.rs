@@ -44,6 +44,7 @@ use crate::db::sqlite::{
 };
 use crate::envelope::{is_uuid_v4, AppError, ValidatedRequest};
 use crate::paths::StorageLayout;
+use crate::tokens::random_seed;
 use rusqlite::{Connection, TransactionBehavior};
 use serde_json::{json, Value};
 use std::fs;
@@ -69,6 +70,14 @@ pub(crate) struct ImportContext<'a> {
     pub directory: &'a Path,
 }
 
+/// Only the facts needed for achievement settlement, after backup verification.
+pub(crate) struct VerifiedBackup<'a> {
+    pub ledger_id: &'a str,
+    pub backup_id: &'a str,
+    pub succeeded_at: &'a str,
+    pub version: &'a str,
+}
+
 pub(crate) struct LedgerStore {
     db: Connection,
     ledger_id: String,
@@ -81,13 +90,10 @@ pub(crate) struct LedgerStore {
 }
 
 impl LedgerStore {
-    pub(crate) fn open(layout: &StorageLayout) -> Result<Self, AppError> {
-        Self::open_with_clock(layout, now_millis)
-    }
-
-    pub(super) fn open_with_clock(
+    pub(crate) fn open(
         layout: &StorageLayout,
         clock: fn() -> i64,
+        before_settlement: impl FnOnce(&mut Self),
     ) -> Result<Self, AppError> {
         let generations = layout.data.join("generations");
         for path in [&generations, &layout.backups, &layout.logs, &layout.temp] {
@@ -155,30 +161,25 @@ impl LedgerStore {
             .as_str()
             .ok_or_else(AppError::unexpected)?
             .to_owned();
-        let mut cursor_key = [0; 32];
-        cursor_key[..16].copy_from_slice(Uuid::new_v4().as_bytes());
-        cursor_key[16..].copy_from_slice(Uuid::new_v4().as_bytes());
         let mut store = Self {
             db,
             ledger_id,
             epoch: meta.epoch,
             recovery,
-            cursor_key,
+            cursor_key: random_seed(),
             shell: layout.shell.clone(),
             attachments: generations.join(generation).join("attachments"),
             clock,
         };
         if meta.schema_version >= 4 && store.recovery.is_none() {
-            if let Err(error) = crate::backup::reconcile_catalog(&mut store, layout) {
-                eprintln!("[bookkeep] backup catalog reconciliation deferred {}", error.code());
-            }
+            before_settlement(&mut store);
             achievements::settle_achievements_after_success(store.read_context());
         }
         Ok(store)
     }
 
-    pub(crate) fn record_backup_success(db: &Connection, success: &crate::backup::witness::Success) -> Result<(), AppError> {
-        if success.succeeded_at > now_iso() {
+    pub(crate) fn record_backup_success(db: &Connection, success: VerifiedBackup<'_>) -> Result<(), AppError> {
+        if success.succeeded_at > now_iso().as_str() {
             return Err(AppError::new("BACKUP_INVALID"));
         }
         let date = &success.succeeded_at[..10];
@@ -198,7 +199,7 @@ impl LedgerStore {
         Ok(())
     }
 
-    pub(crate) fn open_staged(layout: &StorageLayout, pointer: &ActivePointer, success: Option<&crate::backup::witness::Success>) -> Result<Self, AppError> {
+    pub(crate) fn open_staged(layout: &StorageLayout, pointer: &ActivePointer, success: Option<VerifiedBackup<'_>>) -> Result<Self, AppError> {
         let path = pointer.database_path(layout);
         let mut db = open_sqlite(&path, false)?;
         let meta = inspect_meta(&db)?;
@@ -225,7 +226,7 @@ impl LedgerStore {
             if success.ledger_id != ledger_id { return Err(AppError::new("BACKUP_INVALID")); }
             Self::record_backup_success(&db, success)?;
         }
-        let mut store = Self { db, ledger_id, epoch, recovery:None, cursor_key:crate::recognition::random_seed(),
+        let mut store = Self { db, ledger_id, epoch, recovery:None, cursor_key:random_seed(),
             shell:layout.shell.clone(), attachments:path.with_file_name("attachments"), clock:now_millis };
         achievements::settle_achievements_after_success(store.read_context());
         store.db.execute("UPDATE achievement_notice SET status='suppressed',state_at=? WHERE ledger_id=? AND status IN ('pending','shown')",

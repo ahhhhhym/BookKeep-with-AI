@@ -5,18 +5,29 @@ use crate::db::{
     sqlite::{reason, run_in_transaction},
 };
 use crate::envelope::{is_uuid_v4, safe_integer, AppError, ChannelRule, ValidatedRequest};
-use crate::ledger::{now_iso, now_millis, store::{hash_import_payload, hash_payload, LedgerStore}};
+use crate::ledger::{now_iso, now_millis, store::{hash_import_payload, hash_payload, LedgerContext, LedgerStore, VerifiedBackup}};
 use crate::paths::StorageLayout;
-use crate::recognition::{random_seed, TokenCodec};
+use crate::tokens::{random_seed, TokenCodec};
 use ed25519_dalek::SigningKey;
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
+
+impl<'a> From<&'a Success> for VerifiedBackup<'a> {
+    fn from(proof: &'a Success) -> Self {
+        Self {
+            ledger_id: &proof.ledger_id,
+            backup_id: &proof.backup_id,
+            succeeded_at: &proof.succeeded_at,
+            version: &proof.version,
+        }
+    }
+}
 
 const CONFLICT: &str = "CATALOG_DB_HASH_MISMATCH";
 const CATALOG: &str = "bk-backup-catalog.v1";
@@ -248,7 +259,7 @@ pub(crate) fn reconcile_catalog(ledger: &mut LedgerStore, layout: &StorageLayout
                 AND mutation_id=? AND json_extract(result_snapshot_json,'$.record.id')=? AND json_extract(result_snapshot_json,'$.artifact.sha256')=?)",
                 params![context.ledger_id,success.mutation_id,id,entries[id].record.archive_hash], |r| r.get(0))?;
             if registration && success.ledger_id == context.ledger_id {
-                let _ = LedgerStore::record_backup_success(context.db, &success);
+                let _ = LedgerStore::record_backup_success(context.db, (&success).into());
             }
         }
     }
@@ -286,7 +297,7 @@ fn create(layout: &StorageLayout, ledger: &mut LedgerStore, kind: &str, mutation
                     return Err(invalid());
                 }
                 project(layout, c.db, &id, r.archive_hash.as_deref().ok_or_else(invalid)?, &success)?;
-                let _ = LedgerStore::record_backup_success(c.db, &success);
+                let _ = LedgerStore::record_backup_success(c.db, (&success).into());
                 result["record"] = record(c.db, &id)?.view(result["artifact"].clone());
                 result.as_object_mut().unwrap().remove("successVersion");
             }
@@ -323,7 +334,7 @@ fn create(layout: &StorageLayout, ledger: &mut LedgerStore, kind: &str, mutation
         write_exclusive(&witness::completion_path(&path), &certificate)?;
         let success = archive::inspect(&path)?.success.ok_or_else(invalid)?;
         project(layout, c.db, &id, &hash, &success)?;
-        let _ = LedgerStore::record_backup_success(c.db, &success);
+        let _ = LedgerStore::record_backup_success(c.db, (&success).into());
         row.completed(&success.succeeded_at);
         ledger.settle_review_achievements();
     }
@@ -460,16 +471,80 @@ fn log_entries(layout: &StorageLayout) -> Result<Vec<Value>, AppError> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(_) => return Err(storage()),
     };
-    Ok(BufReader::new(input).lines().map_while(Result::ok).filter_map(|s| serde_json::from_str::<Value>(&s).ok())
-        .filter(|v| v["restoreId"].is_string() && v["backupId"].is_string() && v["backupHash"].is_string()
-            && matches!(v["status"].as_str(), Some("switching" | "committed" | "failed"))).collect())
+    parse_log(BufReader::new(input))
+}
+
+fn parse_log(input: impl BufRead) -> Result<Vec<Value>, AppError> {
+    let malformed = || reason("INTEGRITY_ERROR", "RESTORE_LOG_INVALID");
+    let mut entries = Vec::new();
+    for line in input.split(b'\n') {
+        let bytes = line.map_err(|_| storage())?;
+        let entry: Value = serde_json::from_slice(&bytes).map_err(|_| malformed())?;
+        if !entry["restoreId"].as_str().is_some_and(is_uuid_v4)
+            || !entry["backupId"].as_str().is_some_and(is_uuid_v4)
+            || !entry["backupHash"].as_str().is_some_and(hash_valid)
+            || !matches!(entry["status"].as_str(), Some("switching" | "committed" | "failed"))
+        {
+            return Err(malformed());
+        }
+        entries.push(entry);
+    }
+    Ok(entries)
 }
 
 fn append_log(layout: &StorageLayout, entry: &Value) -> Result<(), AppError> {
+    #[cfg(test)]
+    if entry["status"] == "committed" && tests::FAIL_COMMIT_LOG.replace(false) {
+        return Err(storage());
+    }
     let path = layout.data.join("restore-log.jsonl");
     regular_path(&path)?;
-    let mut file = OpenOptions::new().append(true).create(true).open(path).map_err(|_| storage())?;
-    file.write_all(format!("{entry}\n").as_bytes()).and_then(|_| file.sync_all()).map_err(|_| storage())
+    let mut file = OpenOptions::new().read(true).append(true).create(true).open(path).map_err(|_| storage())?;
+    // A complete JSON value may have reached disk without its trailing newline.
+    let mut last = [b'\n'];
+    if file.metadata().map_err(|_| storage())?.len() != 0 {
+        file.seek(SeekFrom::End(-1)).and_then(|_| file.read_exact(&mut last)).map_err(|_| storage())?;
+    }
+    let separator = if last[0] == b'\n' { "" } else { "\n" };
+    file.write_all(format!("{separator}{entry}\n").as_bytes()).and_then(|_| file.sync_all()).map_err(|_| storage())
+}
+
+// The pointer is the commit point. A receipt alone can also come from an imported snapshot.
+fn active_result(c: &LedgerContext<'_>, pointer: &ActivePointer) -> Result<Option<Value>, AppError> {
+    let Some(id) = pointer.restore_id.as_deref() else { return Ok(None) };
+    if pointer.data_epoch.as_deref() != Some(c.epoch) || pointer.ledger_id.as_deref() != Some(c.ledger_id) {
+        return Ok(None);
+    }
+    Ok(receipt(c.db, c.ledger_id, "backup.restore", id)?
+        .map(|(_, result)| result)
+        .filter(|r| r["newDataEpoch"] == c.epoch && r["ledgerId"] == c.ledger_id))
+}
+
+// Run only on a new, validated commit. A status query or preview must never write a log.
+fn preserve_active_commit(
+    layout: &StorageLayout,
+    c: &LedgerContext<'_>,
+    pointer: &ActivePointer,
+    entries: &[Value],
+) -> Result<(), AppError> {
+    let Some(id) = pointer.restore_id.as_deref() else { return Ok(()) };
+    if entries.iter().any(|e| e["restoreId"] == id && e["status"] == "committed") {
+        return Ok(());
+    }
+    let uncertain = || reason("RESTORE_FAILED", "RESTORE_HISTORY_UNCONFIRMED");
+    let result = active_result(c, pointer)?.ok_or_else(uncertain)?;
+    let hash = result["appliedBackupHash"].as_str().filter(|s| hash_valid(s)).ok_or_else(uncertain)?;
+    let backup_id: String = c.db.query_row(
+        "SELECT json_extract(result_ids_json,'$[0]') FROM mutation_receipt
+         WHERE ledger_id=? AND operation='backup.restore' AND mutation_id=?",
+        params![c.ledger_id, id], |row| row.get(0),
+    )?;
+    if !is_uuid_v4(&backup_id) { return Err(uncertain()); }
+    append_log(layout, &json!({
+        "at":now_iso(), "restoreId":id, "backupId":backup_id, "backupHash":hash,
+        "fromGeneration":pointer.previous_generation_id, "toGeneration":pointer.generation_id,
+        "status":"committed"
+    }))
 }
 
 fn preview(layout: &StorageLayout, ledger: &mut LedgerStore, codec: &TokenCodec, id: &str) -> Result<Value, AppError> {
@@ -478,8 +553,14 @@ fn preview(layout: &StorageLayout, ledger: &mut LedgerStore, codec: &TokenCodec,
     let (record, _, checked) = checked_record(layout, c.db, id)?;
     let m = checked.manifest;
     let archive_hash = record.archive_hash.as_deref().ok_or_else(invalid)?;
-    let applied = log_entries(layout)?.into_iter().rev().find(|e| e["status"] == "committed" && e["backupHash"] == archive_hash)
-        .map(|e| e["restoreId"].clone());
+    let pointer = read_active_pointer(layout)?.ok_or_else(|| AppError::new("RESTORE_FAILED"))?;
+    let history = log_entries(layout)?;
+    let applied = if active_result(&c, &pointer)?.is_some_and(|r| r["appliedBackupHash"] == archive_hash) {
+        json!(pointer.restore_id)
+    } else {
+        history.iter().rev().find(|e| e["status"] == "committed" && e["backupHash"] == archive_hash)
+            .map_or(Value::Null, |e| e["restoreId"].clone())
+    };
     let mut warnings = vec!["RESTORE_REPLACES_CURRENT_DATA", "DATASETS_EXCLUDED_OLD_GRANTS_INVALIDATED"];
     if m.content_version.is_none() { warnings.push("LEGACY_DB_ONLY"); }
     let needs_migration = m.db_schema_version != LATEST_SCHEMA_VERSION;
@@ -493,14 +574,28 @@ fn preview(layout: &StorageLayout, ledger: &mut LedgerStore, codec: &TokenCodec,
 
 fn status(layout: &StorageLayout, ledger: &mut LedgerStore, id: &str) -> Result<Value, AppError> {
     let c = ledger.read_context();
-    if read_active_pointer(layout)?.is_some_and(|p| p.restore_id.as_deref() == Some(id)) {
-        if let Some((_, result)) = receipt(c.db, c.ledger_id, "backup.restore", id)? {
+    let pointer = read_active_pointer(layout)?.ok_or_else(|| AppError::new("RESTORE_FAILED"))?;
+    if pointer.restore_id.as_deref() == Some(id) {
+        if let Some(result) = active_result(&c, &pointer)? {
             return Ok(json!({"status":"committed","result":result}));
         }
+        return Ok(json!({"status":"unknown","result":null}));
     }
-    let state = log_entries(layout)?.into_iter().rev().find(|e| e["restoreId"] == id).map_or("unknown", |entry| {
-        match entry["status"].as_str() { Some("committed") => "previously_committed", Some("failed") => "failed", _ => "interrupted" }
-    });
+    let entries = match log_entries(layout) {
+        Ok(entries) => entries,
+        Err(error) => {
+            eprintln!("[bookkeep] restore history unavailable {}", error.code());
+            return Ok(json!({"status":"unknown","result":null}));
+        }
+    };
+    let state = match entries.iter().rev().find(|e| e["restoreId"] == id) {
+        Some(e) if e["status"] == "committed" => "previously_committed",
+        Some(e) if e["status"] == "failed" => "failed",
+        Some(e) if e["fromGeneration"] == pointer.generation_id
+            && e["toGeneration"].as_str().is_some_and(is_uuid_v4)
+            && e["toGeneration"] != pointer.generation_id => "interrupted",
+        _ => "unknown",
+    };
     Ok(json!({"status":state,"result":null}))
 }
 
@@ -519,15 +614,20 @@ fn restore(layout: &StorageLayout, ledger: &mut LedgerStore, codec: &TokenCodec,
         return Ok(result);
     }
     let old_pointer = read_active_pointer(layout)?.ok_or_else(|| AppError::new("RESTORE_FAILED"))?;
+    let history = log_entries(layout)?;
     if old_pointer.restore_id.as_deref() == Some(mutation)
-        || log_entries(layout)?.iter().any(|e| e["restoreId"] == mutation && e["status"] == "committed") {
+        || history.iter().any(|e| e["restoreId"] == mutation && e["status"] == "committed") {
         return Err(reason("STATE_CONFLICT", "RESTORE_ALREADY_APPLIED"));
+    }
+    if history.iter().rev().find(|e| e["restoreId"] == mutation).is_some_and(|e| e["status"] == "switching") {
+        return Err(reason("STATE_CONFLICT", "RESTORE_HISTORY_UNCONFIRMED"));
     }
     if verified["e"] != c.epoch || verified["l"] != c.ledger_id || verified["r"] != revision {
         return Err(reason("TOKEN_EXPIRED", "RESTORE_CONTEXT_STALE"));
     }
     let (row, path, checked) = checked_record(layout, c.db, id)?;
     if row.archive_hash.as_deref() != Some(hash) { return Err(reason("HASH_MISMATCH", "TOKEN_HASH")); }
+    preserve_active_commit(layout, &c, &old_pointer, &history)?;
     let old_epoch = c.epoch.to_owned();
     let pre_restore = create(layout, ledger, "pre_restore", None)?;
     let new_epoch = Uuid::new_v4().to_string();
@@ -543,7 +643,8 @@ fn restore(layout: &StorageLayout, ledger: &mut LedgerStore, codec: &TokenCodec,
         "fromGeneration":old_pointer.generation_id,"toGeneration":pointer.generation_id,"status":"switching"});
     let transaction: Result<Value, AppError> = (|| {
         archive::stage(&path, &destination, &checked)?;
-        let mut new_store = LedgerStore::open_staged(layout, &pointer, checked.success.as_ref())?;
+        let fact = checked.success.as_ref().map(VerifiedBackup::from);
+        let mut new_store = LedgerStore::open_staged(layout, &pointer, fact)?;
         let result = json!({"ledgerId":new_store.ledger_id(),"newDataEpoch":new_epoch,"revision":new_store.revision()?,
             "preRestoreBackupId":pre_restore["record"]["id"],"appliedBackupHash":hash,"replayed":false});
         let revision = new_store.revision()?;
@@ -572,7 +673,10 @@ fn restore(layout: &StorageLayout, ledger: &mut LedgerStore, codec: &TokenCodec,
         }
     }
     log["at"] = json!(now_iso());
-    let _ = append_log(layout, &log);
+    // Never turn an already committed switch into a retryable restore failure.
+    if let Err(error) = append_log(layout, &log) {
+        eprintln!("[bookkeep] restore terminal log not persisted {}", error.code());
+    }
     transaction
 }
 
@@ -596,5 +700,130 @@ pub(crate) fn dispatch(layout: &StorageLayout, ledger: &mut LedgerStore, codec: 
             restore(layout, ledger, codec, token, req.mutation_id.ok_or_else(AppError::unexpected)?)
         }
         _ => Err(field("mode","INVALID_MODE")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::appearance::tests::TestDir;
+
+    thread_local! {
+        pub(super) static FAIL_COMMIT_LOG: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    #[test]
+    fn reopen_rebuilds_catalog_and_restore_keeps_one_verified_backup_fact() {
+        let dir = TestDir::new();
+        let layout = StorageLayout::at(dir.0.clone());
+        let mut ledger = crate::startup::open_ledger(&layout).unwrap();
+        let backup = create(&layout, &mut ledger, "manual", Some(&Uuid::new_v4().to_string())).unwrap();
+        let id = backup["record"]["id"].as_str().unwrap();
+        let at = backup["record"]["finishedAt"].as_str().unwrap();
+        let assert_fact = |ledger: &mut LedgerStore| {
+            let c = ledger.read_context();
+            let facts: i64 = c.db.query_row(
+                "SELECT count(*) FROM achievement_fact WHERE ledger_id=? AND kind='manual_backup'
+                 AND source_id=? AND succeeded_at=? AND evidence=?",
+                params![c.ledger_id, id, at, format!("archive/verified-{COMPLETION}")],
+                |row| row.get(0),
+            ).unwrap();
+            assert_eq!(facts, 1);
+        };
+        assert_fact(&mut ledger);
+        drop(ledger);
+        fs::write(layout.backups.join("catalog.json"), b"{}").unwrap();
+        let mut reopened = crate::startup::open_ledger(&layout).unwrap();
+        let catalog = read_catalog(&layout).unwrap();
+        assert_eq!(catalog[id].record.status, "completed");
+        assert_fact(&mut reopened);
+        let codec = TokenCodec::default();
+        let preview = preview(&layout, &mut reopened, &codec, id).unwrap();
+        restore(&layout, &mut reopened, &codec, preview["restoreToken"].as_str().unwrap(),
+            &Uuid::new_v4().to_string()).unwrap();
+        assert_fact(&mut reopened);
+    }
+
+    #[test]
+    fn missing_terminal_record_is_reconciled_before_the_next_switch() {
+        let dir = TestDir::new();
+        let layout = StorageLayout::at(dir.0.clone());
+        let mut ledger = crate::startup::open_ledger(&layout).unwrap();
+        let codec = TokenCodec::default();
+        let uuid = || Uuid::new_v4().to_string();
+        let backup = create(&layout, &mut ledger, "manual", Some(&uuid())).unwrap();
+        let id = backup["record"]["id"].as_str().unwrap();
+        let inspect = |store: &mut LedgerStore| preview(&layout, store, &codec, id).unwrap();
+        let first = uuid();
+        let initial = inspect(&mut ledger);
+        FAIL_COMMIT_LOG.set(true);
+        let result = restore(&layout, &mut ledger, &codec,
+            initial["restoreToken"].as_str().unwrap(), &first).unwrap();
+        assert_eq!(result["newDataEpoch"], ledger.epoch());
+        drop(ledger);
+
+        let mut ledger = crate::startup::open_ledger(&layout).unwrap();
+        assert_eq!(status(&layout, &mut ledger, &first).unwrap(),
+            json!({"status":"committed","result":result}));
+        let preview = inspect(&mut ledger);
+        assert_eq!(preview["lastAppliedRestoreId"], first);
+        let token = preview["restoreToken"].as_str().unwrap();
+        assert_eq!(restore(&layout, &mut ledger, &codec, token, &first).unwrap()["replayed"], true);
+        let pending = log_entries(&layout).unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0]["status"], "switching");
+
+        // A failed repair must not throw away the last authoritative pointer.
+        let second = uuid();
+        FAIL_COMMIT_LOG.set(true);
+        assert_eq!(restore(&layout, &mut ledger, &codec, token, &second).unwrap_err().code(),
+            "STORAGE_UNAVAILABLE");
+        assert_eq!(result["newDataEpoch"], ledger.epoch());
+        let next = restore(&layout, &mut ledger, &codec, token, &second).unwrap();
+        assert_ne!(result["newDataEpoch"], next["newDataEpoch"]);
+        assert_eq!(status(&layout, &mut ledger, &first).unwrap()["status"], "previously_committed");
+        assert_eq!(status(&layout, &mut ledger, &second).unwrap()["status"], "committed");
+        let fresh = inspect(&mut ledger);
+        assert_eq!(fresh["lastAppliedRestoreId"], second);
+        let duplicate = restore(&layout, &mut ledger, &codec,
+            fresh["restoreToken"].as_str().unwrap(), &first).unwrap_err();
+        assert_eq!(duplicate.code(), "STATE_CONFLICT");
+        assert_eq!(next["newDataEpoch"], ledger.epoch());
+        assert_eq!(log_entries(&layout).unwrap().len(), 4);
+    }
+
+    #[test]
+    fn switching_requires_evidence_and_damaged_history_is_not_a_valid_prefix() {
+        let dir = TestDir::new();
+        let layout = StorageLayout::at(dir.0.clone());
+        let mut ledger = crate::startup::open_ledger(&layout).unwrap();
+        let active = read_active_pointer(&layout).unwrap().unwrap();
+        let uuid = || Uuid::new_v4().to_string();
+        let id = uuid();
+        let mut entry = json!({"restoreId":id, "backupId":uuid(), "backupHash":"a".repeat(64),
+            "status":"switching", "fromGeneration":uuid(), "toGeneration":uuid()});
+        fs::write(layout.data.join("restore-log.jsonl"), entry.to_string()).unwrap();
+        assert_eq!(status(&layout, &mut ledger, &id).unwrap()["status"], "unknown");
+        entry["fromGeneration"] = json!(active.generation_id);
+        append_log(&layout, &entry).unwrap();
+        assert_eq!(log_entries(&layout).unwrap().len(), 2);
+        assert_eq!(status(&layout, &mut ledger, &id).unwrap()["status"], "interrupted");
+        entry["status"] = json!("failed");
+        append_log(&layout, &entry).unwrap();
+        assert_eq!(status(&layout, &mut ledger, &id).unwrap()["status"], "failed");
+        append_log(&layout, &json!({"status":"committed"})).unwrap();
+        assert_eq!(status(&layout, &mut ledger, &id).unwrap()["status"], "unknown");
+        assert_eq!(log_entries(&layout).unwrap_err().code(), "INTEGRITY_ERROR");
+        assert_eq!(parse_log(&b"{broken"[..]).unwrap_err().code(), "INTEGRITY_ERROR");
+
+        struct Broken;
+        impl Read for Broken {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other("simulated read failure"))
+            }
+        }
+        let prefix = format!("{entry}\n");
+        let reader = BufReader::new(prefix.as_bytes().chain(Broken));
+        assert_eq!(parse_log(reader).unwrap_err().code(), "STORAGE_UNAVAILABLE");
     }
 }

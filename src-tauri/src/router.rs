@@ -2,7 +2,7 @@ use crate::appearance::{load_appearance, save_appearance, ThemeSource};
 use crate::dataset::{self, Dataset};
 use crate::desktop::{CloseHandshake, CloseRequest, DesktopServices, NativeClose, BILLING_DOCS};
 use crate::envelope::{
-    build_error_envelope, build_ok_envelope, extract_request_id, is_uuid_v4, safe_integer,
+    build_error_envelope, build_ok_envelope, extract_request_id, is_uuid_v4, mutation_rule, rule, safe_integer,
     validate_request, AppError, ChannelRule, EnvelopeBase, FieldIssue, ValidatedRequest,
     CANDIDATE_SCHEMA_VERSION, DEEPSEEK_ENDPOINT, DEEPSEEK_MODEL, MAX_SAFE_INTEGER, MOCK_MODEL,
     PROMPT_VERSION,
@@ -20,11 +20,10 @@ use crate::privacy::{privacy_text, PRIVACY_VERSION};
 use crate::probe::{ProbeService, FIXTURE_ID};
 use crate::provider_transport::ReqwestTransport;
 use crate::rate_limit::{RateLimiter, SECRET_SUBMIT_RATE_LIMIT};
-use crate::recognition::{self, RecognitionService, TokenCodec, IMPORT_PROMPT, JOB_STATES, NOTICE_VERSION};
-use crate::review::{
-    ReviewActivityService, ReviewService, ACTIVITY_EVENTS, EDITABLE_FIELDS, REVIEW_STATES,
-};
+use crate::recognition::{self, RecognitionService};
+use crate::review::{validation as review_validation, ReviewActivityService, ReviewService};
 use crate::secrets::{DpapiEncryption, SecretStore};
+use crate::tokens::TokenCodec;
 use serde_json::{json, Map, Value};
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -46,7 +45,6 @@ pub struct AppState {
     foreground_clock: Mutex<ForegroundClock>,
     secrets: Arc<Mutex<SecretStore>>,
     recognition: Arc<RecognitionService>,
-    recognition_startup_error: Option<AppError>,
     dataset: Mutex<Option<Dataset>>,
     dataset_dir_picker: Mutex<Box<dyn Fn() -> Option<PathBuf> + Send>>,
     review: ReviewService,
@@ -65,7 +63,7 @@ pub struct AppState {
 impl AppState {
     pub fn from_layout(layout: Option<StorageLayout>) -> Self {
         let appearance = layout.as_ref().map(|layout| load_appearance(&layout.shell));
-        let (mut ledger, ledger_startup_error) = match layout.as_ref().map(LedgerStore::open) {
+        let (mut ledger, ledger_startup_error) = match layout.as_ref().map(crate::startup::open_ledger) {
             Some(Ok(ledger)) => (Some(ledger), None),
             Some(Err(error)) => (None, Some(error)),
             None => (None, None),
@@ -75,12 +73,11 @@ impl AppState {
             .map(|ledger| ledger.epoch().to_owned())
             .or_else(|| layout.is_none().then(|| Uuid::new_v4().to_string()));
         let images = ImageService::default();
+        let recognition = Arc::new(RecognitionService::default());
         if let Some(ledger) = ledger.as_mut() {
             images.startup(ledger);
+            recognition.bind_ledger(ledger);
         }
-        let recognition_startup_error = ledger
-            .as_mut()
-            .and_then(|ledger| RecognitionService::recover(ledger).err());
         let revision = ledger
             .as_ref()
             .and_then(|ledger| ledger.revision().ok())
@@ -99,8 +96,7 @@ impl AppState {
             });
         Self {
             secrets: Arc::new(Mutex::new(secrets)),
-            recognition: Arc::new(RecognitionService::default()),
-            recognition_startup_error,
+            recognition,
             dataset: Mutex::new(dataset),
             dataset_dir_picker: Mutex::new(Box::new(|| {
                 rfd::FileDialog::new()
@@ -165,8 +161,7 @@ impl AppState {
         if let Ok(mut maintenance) = self.maintenance.lock() {
             maintenance.sync(ledger);
         }
-        self.recognition.cancel_generation();
-        let _ = RecognitionService::recover(ledger);
+        self.recognition.bind_ledger(ledger);
         self.reconcile_dataset(ledger);
     }
 
@@ -246,15 +241,6 @@ impl Drop for AppState {
             dataset.shutdown();
         }
         self.recognition.stop();
-    }
-}
-
-const fn rule(allow_null_epoch: bool, required_keys: &'static [&'static str]) -> ChannelRule {
-    ChannelRule {
-        allow_null_epoch,
-        require_mutation_id: false,
-        required_keys,
-        optional_keys: &[],
     }
 }
 
@@ -421,11 +407,11 @@ pub(crate) fn dispatch_ipc_with_foreground(
                 ledger.dispatch(channel, &request)
             }
         })()
-    } else if let Some(spec) = review_import_rule(channel, &raw_request["payload"]) {
+    } else if let Some(spec) = review_validation::channel_rule(channel, &raw_request["payload"]) {
         (|| {
             let request = validate_request(&spec, &raw_request, base.data_epoch.as_deref())?;
             let input = json!(request.payload);
-            validate_review_import_input(channel, &input)?;
+            review_validation::validate_payload(channel, &input)?;
             if channel == "skeleton.mockRecognition" {
                 return recognition::mock_diagnostic(&input["scenario"]);
             }
@@ -756,13 +742,6 @@ fn provider_capabilities(
     }))
 }
 
-fn mutation_rule(required_keys: &'static [&'static str]) -> ChannelRule {
-    ChannelRule {
-        require_mutation_id: true,
-        ..rule(false, required_keys)
-    }
-}
-
 fn mutation_id<'a>(request: &ValidatedRequest<'a>) -> Result<&'a str, AppError> {
     request.mutation_id.ok_or_else(AppError::unexpected)
 }
@@ -816,296 +795,6 @@ fn validate_secret_input(payload: &Map<String, Value>) -> Result<(), AppError> {
     Err(error)
 }
 
-fn review_import_rule(channel: &str, input: &Value) -> Option<ChannelRule> {
-    Some(match channel {
-        "skeleton.mockRecognition" => rule(true, &["scenario"]),
-        "recognition.start" => mutation_rule(&[
-            "images",
-            "provider",
-            "promptVersion",
-            "uploadConsent",
-            "forceNew",
-            "reason",
-        ]),
-        "recognition.cancel" => mutation_rule(&["jobId", "expectedVersion"]),
-        "recognition.retry" | "recognition.resume" => mutation_rule(&[
-            "jobId",
-            "expectedVersion",
-            "possibleChargeAccepted",
-            "uploadConsent",
-        ]),
-        "recognition.status" => rule(false, &["jobId", "statusFilter", "page"]),
-        "candidate.list" => ChannelRule {
-            optional_keys: &["reviewStates"],
-            ..rule(false, &["jobId", "page"])
-        },
-        "candidate.delete" | "candidate.restore" => mutation_rule(&["id", "expectedVersion"]),
-        "candidate.reject" => mutation_rule(&["id", "expectedVersion", "reason"]),
-        "candidate.update" => ChannelRule {
-            optional_keys: &[
-                "patch",
-                "duplicateResolution",
-                "reviewDigest",
-                "warningCode",
-                "field",
-            ],
-            ..mutation_rule(&["id", "expectedVersion", "action", "reason"])
-        },
-        "candidate.approve" => ChannelRule {
-            optional_keys: &[
-                "id",
-                "expectedVersion",
-                "confirmation",
-                "items",
-                "previewToken",
-            ],
-            require_mutation_id: matches!(input["mode"].as_str(), Some("single" | "commit")),
-            ..rule(false, &["mode"])
-        },
-        "review.activity" => rule(false, &["jobId", "event"]),
-        "review.metrics" => rule(false, &["jobId"]),
-        _ => return None,
-    })
-}
-
-fn exact_keys(value: &Value, keys: &[&str]) -> bool {
-    value
-        .as_object()
-        .is_some_and(|o| o.len() == keys.len() && keys.iter().all(|k| o.contains_key(*k)))
-}
-
-fn uuid_value(value: &Value) -> bool {
-    value.as_str().is_some_and(is_uuid_v4)
-}
-
-fn hash_value(value: &Value) -> bool {
-    value
-        .as_str()
-        .is_some_and(|s| s.len() == 64 && s.bytes().all(|b| matches!(b,b'0'..=b'9'|b'a'..=b'f')))
-}
-
-fn wire_text(value: &Value, max: usize) -> bool {
-    value
-        .as_str()
-        .is_some_and(|s| s.encode_utf16().count() <= max)
-}
-
-fn enum_value(value: &Value, allowed: &[&str]) -> bool {
-    value.as_str().is_some_and(|s| allowed.contains(&s))
-}
-
-fn enum_array(value: &Value, allowed: &[&str]) -> bool {
-    value.as_array().is_some_and(|items| {
-        items.len() <= allowed.len() && items.iter().all(|v| enum_value(v, allowed))
-    })
-}
-
-fn job_version(input: &Value) -> bool {
-    uuid_value(&input["jobId"])
-        && safe_integer(&input["expectedVersion"], 1, 2_147_483_646).is_some()
-}
-
-fn candidate_version(input: &Value) -> bool {
-    uuid_value(&input["id"]) && safe_integer(&input["expectedVersion"], 1, 2_147_483_647).is_some()
-}
-
-fn upload_consent(value: &Value) -> bool {
-    exact_keys(value, &["preparedHash", "confirmed", "noticeVersion"])
-        && hash_value(&value["preparedHash"])
-        && value["confirmed"] == true
-        && value["noticeVersion"] == NOTICE_VERSION
-}
-
-fn valid_start(input: &Value) -> bool {
-    let (Some(images), Some(consents)) = (
-        input["images"].as_array(),
-        input["uploadConsent"].as_array(),
-    ) else {
-        return false;
-    };
-    (1..=20).contains(&images.len())
-        && images.iter().all(|item| {
-            exact_keys(item, &["imageAssetId", "preparedHash"])
-                && uuid_value(&item["imageAssetId"])
-                && hash_value(&item["preparedHash"])
-        })
-        && consents.len() == images.len()
-        && consents.iter().all(upload_consent)
-        && enum_value(&input["provider"], &["mock", "deepseek"])
-        && input["promptVersion"] == IMPORT_PROMPT
-        && input["forceNew"].is_boolean()
-        && (input["reason"].is_null()
-            || (wire_text(&input["reason"], 500)
-                && input["reason"].as_str().is_some_and(|s| {
-                    !s.trim_matches(|c: char| {
-                        (c.is_whitespace() && c != '\u{85}') || c == '\u{feff}'
-                    })
-                    .is_empty()
-                })))
-        && (input["forceNew"] != true || !input["reason"].is_null())
-}
-
-fn valid_page(page: &Value) -> bool {
-    exact_keys(page, &["limit", "cursor"])
-        && safe_integer(&page["limit"], 1, 100).is_some()
-        && (page["cursor"].is_null() || wire_text(&page["cursor"], 2048))
-}
-
-fn valid_patch(patch: &Value) -> bool {
-    patch.as_object().is_some_and(|o| {
-        !o.is_empty()
-            && o.iter().all(|(k, v)| {
-                EDITABLE_FIELDS.contains(&k.as_str())
-                    && if v.is_null() {
-                        k != "timePrecision"
-                    } else {
-                        match k.as_str() {
-                            "amountFen" => {
-                                safe_integer(v, -MAX_SAFE_INTEGER, MAX_SAFE_INTEGER).is_some()
-                            }
-                            "timePrecision" => enum_value(v, &["unknown", "date", "minute"]),
-                            "transactionKind" => enum_value(
-                                v,
-                                &[
-                                    "expense", "refund", "transfer", "income", "failed", "closed",
-                                ],
-                            ),
-                            "amountBasis" => enum_value(v, &["paid_total", "line_payment"]),
-                            "groupKey" => v.as_str().is_some_and(|s| {
-                                (1..=64).contains(&s.len())
-                                    && s.bytes().all(|b| (0x21..=0x7e).contains(&b))
-                            }),
-                            _ => wire_text(v, 100),
-                        }
-                    }
-            })
-    })
-}
-
-fn valid_update(input: &Value) -> bool {
-    if !candidate_version(input)
-        || crate::ledger::store::review_text(&input["reason"], 500).is_err()
-    {
-        return false;
-    }
-    let mut keys = vec!["id", "expectedVersion", "reason", "action"];
-    let valid = match input["action"].as_str() {
-        Some("edit") => {
-            keys.push("patch");
-            valid_patch(&input["patch"])
-        }
-        Some("reopen") => true,
-        Some("resolve_duplicate") => {
-            keys.extend(["duplicateResolution", "reviewDigest"]);
-            enum_value(&input["duplicateResolution"], &["distinct", "duplicate"])
-                && hash_value(&input["reviewDigest"])
-        }
-        Some("resolve_warning") => {
-            keys.extend(["warningCode", "field", "reviewDigest"]);
-            wire_text(&input["warningCode"], 64)
-                && (input["field"].is_null() || wire_text(&input["field"], 64))
-                && hash_value(&input["reviewDigest"])
-        }
-        _ => false,
-    };
-    valid && exact_keys(input, &keys)
-}
-
-fn valid_approval_item(input: &Value, keys: &[&str]) -> bool {
-    let confirm = &input["confirmation"];
-    exact_keys(input, keys)
-        && candidate_version(input)
-        && exact_keys(
-            confirm,
-            &[
-                "amount",
-                "date",
-                "name",
-                "category",
-                "confirmedVersion",
-                "reviewDigest",
-            ],
-        )
-        && ["amount", "date", "name", "category"]
-            .into_iter()
-            .all(|key| confirm[key].is_boolean())
-        && safe_integer(&confirm["confirmedVersion"], 1, 2_147_483_647).is_some()
-        && hash_value(&confirm["reviewDigest"])
-}
-
-fn valid_approval(input: &Value) -> bool {
-    match input["mode"].as_str() {
-        Some("single") => {
-            valid_approval_item(input, &["mode", "id", "expectedVersion", "confirmation"])
-        }
-        Some("commit") => {
-            exact_keys(input, &["mode", "previewToken"])
-                && wire_text(&input["previewToken"], 200_000)
-        }
-        Some("preview") => {
-            exact_keys(input, &["mode", "items"])
-                && input["items"].as_array().is_some_and(|items| {
-                    let mut seen = HashSet::new();
-                    (1..=100).contains(&items.len())
-                        && items.iter().all(|item| {
-                            valid_approval_item(item, &["id", "expectedVersion", "confirmation"])
-                                && seen.insert(item["id"].as_str())
-                        })
-                })
-        }
-        _ => false,
-    }
-}
-
-fn validate_review_import_input(channel: &str, input: &Value) -> Result<(), AppError> {
-    let job_or_null = || input["jobId"].is_null() || uuid_value(&input["jobId"]);
-    let valid = match channel {
-        "skeleton.mockRecognition" => return Ok(()),
-        "recognition.start" => valid_start(input),
-        "recognition.cancel" => job_version(input),
-        "recognition.retry" | "recognition.resume" => {
-            job_version(input)
-                && input["possibleChargeAccepted"] == true
-                && upload_consent(&input["uploadConsent"])
-        }
-        "recognition.status" => {
-            job_or_null()
-                && valid_page(&input["page"])
-                && enum_array(&input["statusFilter"], JOB_STATES)
-        }
-        "candidate.list" => {
-            job_or_null()
-                && valid_page(&input["page"])
-                && input
-                    .get("reviewStates")
-                    .is_none_or(|states| enum_array(states, REVIEW_STATES))
-        }
-        "candidate.delete" | "candidate.restore" => candidate_version(input),
-        "candidate.reject" => {
-            candidate_version(input)
-                && crate::ledger::store::review_text(&input["reason"], 500).is_ok()
-        }
-        "candidate.update" => valid_update(input),
-        "candidate.approve" => valid_approval(input),
-        "review.activity" => {
-            uuid_value(&input["jobId"]) && enum_value(&input["event"], ACTIVITY_EVENTS)
-        }
-        "review.metrics" => job_or_null(),
-        _ => false,
-    };
-    if valid {
-        return Ok(());
-    }
-    let issue = if channel.starts_with("review.") {
-        "INVALID_MAINTENANCE_INPUT"
-    } else if channel.starts_with("recognition.") || channel == "candidate.list" {
-        "INVALID_IMPORT_INPUT"
-    } else {
-        "INVALID_REVIEW_INPUT"
-    };
-    Err(AppError::new("PAYLOAD_INVALID").with_field("payload", issue))
-}
-
 fn dispatch_review_import(
     state: &AppState,
     ledger: &mut LedgerStore,
@@ -1122,9 +811,6 @@ fn dispatch_review_import(
     match channel {
         "recognition.status" => state.recognition.status(ledger, input),
         "recognition.start" | "recognition.cancel" | "recognition.retry" | "recognition.resume" => {
-            if let Some(error) = &state.recognition_startup_error {
-                return Err(error.clone());
-            }
             let result =
                 state
                     .recognition
@@ -1322,6 +1008,7 @@ fn dispatch_long_running(
 mod tests {
     use super::*;
     use crate::appearance::tests::TestDir;
+    use crate::recognition::{IMPORT_PROMPT, NOTICE_VERSION};
 
     const REQUEST_ID: &str = "2ba34832-a88d-487a-9f74-30a754ef6fd9";
 
@@ -1960,6 +1647,54 @@ mod tests {
         assert_eq!(first["data"]["replayed"], false);
         assert_eq!(create()["data"]["replayed"], true);
         assert_eq!(call(&state, "backup.list", epoch, json!({}))["data"]["totalCount"], 1);
+    }
+
+    #[test]
+    fn restore_replaces_the_queue_recovery_result_without_replaying_jobs() {
+        let dir = TestDir::new();
+        let state = test_state(&dir);
+        let asset = m3_prepared(&state, &dir);
+        // Queue without waking a worker so the backup contains an eligible, unsent job.
+        let job = state.recognition.mutate(
+            state.ledger.lock().unwrap().as_mut().unwrap(), &state.secrets,
+            "recognition.start", &m3_start(&asset, "mock", true), &recognition::uuid(),
+        ).unwrap()["createdIds"][0].clone();
+        let backup = m3_ok(m3_write(&state, "backup.create",
+            json!({"kind":"manual","containsPrivateDataAcknowledged":true})));
+        let restore = |id: &str| {
+            let preview = m3_ok(m3_read(&state, "backup.restore",
+                json!({"mode":"preview","backupId":backup["record"]["id"]})));
+            m3_ok(mutation(&state, "backup.restore", &epoch(&state),
+                json!({"mode":"commit","restoreToken":preview["restoreToken"],
+                    "currentDataWillBeReplaced":true}), id))
+        };
+        let old = epoch(&state);
+        let first = recognition::uuid();
+        recognition::FAIL_NEXT_RECOVERY.set(true);
+        let committed = restore(&first);
+        assert_ne!(old, epoch(&state));
+        assert_eq!(committed["newDataEpoch"], epoch(&state));
+        assert_eq!(m3_ok(m3_read(&state, "backup.restoreStatus",
+            json!({"restoreId":first})))["status"], "committed");
+        let blocked = m3_write(&state, "recognition.start", m3_start(&asset, "mock", true));
+        assert_eq!(blocked["error"]["code"], "STORAGE_FULL");
+        let unchanged = m3_status(&state, &job);
+        assert_eq!(unchanged["needsConsent"], false);
+        assert_eq!(unchanged["attempt"], 0);
+        assert_eq!(restore(&first)["replayed"], true);
+        assert_eq!(m3_write(&state, "recognition.start", m3_start(&asset, "mock", true))
+            ["error"]["code"], "STORAGE_FULL");
+
+        let next = restore(&recognition::uuid());
+        assert_ne!(committed["newDataEpoch"], next["newDataEpoch"]);
+        let waiting = m3_status(&state, &job);
+        assert_eq!(waiting["needsConsent"], true);
+        assert_eq!(waiting["attempt"], 0);
+        m3_ok(m3_write(&state, "recognition.resume", json!({
+            "jobId":job, "expectedVersion":waiting["version"],
+            "uploadConsent":m3_consent(&asset), "possibleChargeAccepted":true
+        })));
+        m3_wait(&state, &job, |j| j["status"] == "completed");
     }
 
     #[test]
@@ -2843,7 +2578,7 @@ mod tests {
         let db = rusqlite::Connection::open(pointer.database_path(&layout)).unwrap();
         db.execute("UPDATE app_meta SET migration_state='clean'", []).unwrap();
         drop(db);
-        let healthy = LedgerStore::open(&layout).unwrap();
+        let healthy = crate::startup::open_ledger(&layout).unwrap();
         assert!(healthy.assert_writable().is_ok());
         *recovered.ledger.lock().unwrap() = Some(healthy);
         dataset_restore(&recovered, &backup["record"]["id"]);
@@ -3235,6 +2970,7 @@ mod tests {
             Box::new(M3Http(f)),
             [backoff, backoff],
         ));
+        state.recognition.bind_ledger(state.ledger.lock().unwrap().as_mut().unwrap());
         m3_save_secret(state);
     }
 
@@ -3951,6 +3687,7 @@ mod tests {
         let dir = TestDir::new();
         let mut state = test_state(&dir);
         state.recognition = Arc::new(RecognitionService::new(Box::new(TimeoutHttp), [20, 40]));
+        state.recognition.bind_ledger(state.ledger.lock().unwrap().as_mut().unwrap());
         m3_save_secret(&state);
         let asset = m3_prepared(&state, &dir);
         let started = m3_ok(m3_write(
